@@ -1,0 +1,16 @@
+scenario,matched,correct,wrong_matches,missed_matches,precision,recall
+A1_no_change,2,2,0,0,1.0,1.0
+A2_constant,2,2,0,0,1.0,1.0
+A3_instruction_add,2,2,0,0,1.0,1.0
+A4_instruction_delete,2,2,0,0,1.0,1.0
+A5_operand,2,2,0,0,1.0,1.0
+A6_opcode,1,1,0,0,1.0,1.0
+A7_parameter,2,2,0,0,1.0,1.0
+B7_block_membership,3,3,0,0,1.0,1.0
+C1_ssa_renumber,2,2,0,0,1.0,1.0
+C2_def_use,4,4,0,0,1.0,1.0
+C3_same_opcode,4,4,0,0,1.0,1.0
+E1_single_move,3,3,0,0,1.0,1.0
+E2_sequence_move,4,4,0,0,1.0,1.0
+E3_move_preserve_use,3,3,0,0,1.0,1.0
+E4_move_change_user,3,3,0,0,1.0,1.0

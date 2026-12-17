@@ -1,4 +1,4 @@
-# PatchIR-M v1.0.0
+# PatchIR-M v2.0.0
 
 PatchIR-M is a standalone LLVM 18 based, dual-Module diff prototype. It parses a complete `before.ll` and `after.ll`, analyzes both independently, matches functions/basic blocks/instructions, and emits a compact LLVM-like diff using only `FUNC`, `@@ bbN`, `+`, and `-` for function-body edits.
 
@@ -8,11 +8,11 @@ PatchIR-M is a standalone LLVM 18 based, dual-Module diff prototype. It parses a
 
 - Two complete LLVM IR Modules are the input.
 - LLVM 18 New Pass Manager is used for per-Module snapshot analysis.
-- Dual-Module matching is performed by the driver, not by pretending a ModulePass receives two Modules.
+- The CLI accepts two modules. The plugin accepts After as its current module and independently parses an explicit Before path; both invoke the same core.
 - Basic-block identifiers are assigned as `bb0`, `bb1`, ... from the before-side order; matched after blocks inherit those identifiers. New after blocks receive new identifiers.
-- Matching uses structural evidence (terminator, opcode multiset, block size, PHI count, predecessor/successor degree); original block names are only a weak tie-break hint.
-- Instructions are aligned within matched blocks. Same-opcode instructions can be treated as modifications; opcode changes become delete/add.
-- A safe, single-use pure expression may be inlined into its user when it is shorter than the standalone producer. Loads, stores, calls, atomics, PHIs, and terminators are never inlined.
+- Matching uses entry/content anchors, CFG neighbors, loop/dominator evidence and maximum-weight block assignment; ambiguous ties can remain unmatched.
+- Instructions are matched across the function using types, mapped operands and def-use neighborhoods; a conservative final local alignment handles changes. Opcode changes become delete/add.
+- Expression inlining is disabled by default; `--inline` enables a separate optional representation step for added, single-use pure expressions. Loads, stores, calls, atomics, PHIs, and terminators are never inlined.
 - Debug location attachments are omitted from emitted instruction text; other metadata is retained.
 - No legacy PatchIR code, schemas, event models, or Ground Truth are required.
 
@@ -22,7 +22,7 @@ PatchIR-M is a standalone LLVM 18 based, dual-Module diff prototype. It parses a
 - `llvm-config-18`, `clang++`/`g++`, CMake >= 3.20, Ninja
 - C++17
 
-This source package was generated in an environment without LLVM 18 development headers/libraries. Therefore, compilation and LLVM integration tests have **not** been executed here. Build and test it in the target LLVM 18 environment before using it for research or training.
+Built and tested with LLVM 18.1.3. See [REPORT.md](REPORT.md) for current correctness results and remaining limitations; successful generation is not proof of semantic matching accuracy.
 
 ## Build
 
@@ -52,10 +52,10 @@ Select one function:
 build/patchir-m diff --before before.ll --after after.ll --function parse_string
 ```
 
-Disable expression inlining:
+Opt in to expression inlining (use `--no-inline` to explicitly keep the default):
 
 ```bash
-build/patchir-m diff --before before.ll --after after.ll --no-inline
+build/patchir-m diff --before before.ll --after after.ll --inline
 ```
 
 JSON wrapper:
@@ -118,3 +118,7 @@ python3 tests/run_tests.py build/patchir-m tests/fixtures
 ```
 
 The integration tests cover unchanged functions, operand modification, branch target changes, and deterministic output. Extend the fixtures before claiming support for PHI, loops, split/merge, memory, and complex control-flow cases.
+
+## v2 verification and diagnostics
+
+See [v2 design](docs/V2_DESIGN.md) and [reproduction commands](docs/V2_RUN.md). `--diagnostics pairs.json` writes pairing evidence separately from PatchIR. `python3 scripts/evaluate_v2.py` reproduces the frozen first 20 real cases; their source/PatchIR comparison is in [artifacts/v2-real/examples.md](artifacts/v2-real/examples.md).

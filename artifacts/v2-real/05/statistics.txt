@@ -1,0 +1,1 @@
+functions_compared=1 functions_added=0 functions_deleted=0 blocks_matched=6 instructions_matched=29 instructions_added=8 instructions_deleted=3 instructions_modified=11 expressions_inlined=0

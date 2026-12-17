@@ -1,0 +1,25 @@
+test_name_cycle FAIL FUNC @f
+@@ bb0
+-   %b = mul i32 %a, 2
++   %b = mul i32 %b, 2
+
+
+test_phi FAIL FUNC @f
+@@ bb3
+-   %p = phi i32 [ %x, %l ], [ 2, %r ]
++   %p = phi i32 [ 2, %r ], [ %x, %left ]
+
+
+test_scope FAIL 
+test_move FAIL FUNC @f
+@@ bb0
+-   %a = add i32 %x, 1
+
+@@ bb1
+-   ret i32 %a
++   ret i32 add i32(%x, 1)
+
+
+test_argument_insert PASS
+test_global_rename FAIL 
+test_attributes FAIL 

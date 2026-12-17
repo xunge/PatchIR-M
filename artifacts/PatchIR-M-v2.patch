@@ -1,0 +1,3403 @@
+--- a/src/PatchIR.cpp
++++ b/src/PatchIR.cpp
+@@ -1,915 +1,672 @@
+ #include "patchirm/PatchIR.h"
+-
+-#include "llvm/ADT/SmallVector.h"
+-#include "llvm/IR/Argument.h"
+-#include "llvm/IR/BasicBlock.h"
+-#include "llvm/IR/InstrTypes.h"
+-#include "llvm/IR/CFG.h"
+-#include "llvm/IR/Constants.h"
+-#include "llvm/IR/DebugInfo.h"
+-#include "llvm/IR/DerivedTypes.h"
+-#include "llvm/IR/Function.h"
++#include "Matching.h"
++#include "Representation.h"
++#include "Serialization.h"
+ #include "llvm/IR/GlobalVariable.h"
+ #include "llvm/IR/Instructions.h"
+-#include "llvm/IR/IntrinsicInst.h"
+-#include "llvm/IR/Module.h"
+-#include "llvm/IR/Operator.h"
++#include "llvm/IR/Verifier.h"
+ #include "llvm/Support/raw_ostream.h"
+-
+ #include <algorithm>
+-#include <cctype>
+-#include <cmath>
++#include <functional>
+ #include <map>
+-#include <numeric>
+ #include <set>
+ #include <sstream>
++#include <stdexcept>
+ #include <tuple>
+-#include <unordered_map>
+-#include <unordered_set>
+-#include <utility>
+-
+ namespace patchirm {
++using namespace llvm;
+ namespace {
+-
+-using llvm::Argument;
+-using llvm::BasicBlock;
+-using llvm::BinaryOperator;
+-using llvm::CastInst;
+-using llvm::CmpInst;
+-using llvm::Function;
+-using llvm::GetElementPtrInst;
+-using llvm::Instruction;
+-using llvm::Module;
+-using llvm::SelectInst;
+-using llvm::Value;
+-
+-std::string valueOperand(const Value *V) {
+-  std::string S;
+-  llvm::raw_string_ostream OS(S);
+-  V->printAsOperand(OS, false);
+-  OS.flush();
+-  return S;
+-}
+-
+-std::string typeString(const llvm::Type *T) {
+-  std::string S;
+-  llvm::raw_string_ostream OS(S);
+-  T->print(OS);
+-  OS.flush();
+-  return S;
+-}
+-
+-std::string instructionString(const Instruction &I) {
+-  std::string S;
+-  llvm::raw_string_ostream OS(S);
+-  I.print(OS);
+-  OS.flush();
+-  return S;
+-}
+-
+-std::string functionSignature(const Function &F) {
+-  std::string S;
+-  llvm::raw_string_ostream OS(S);
+-  F.getFunctionType()->print(OS);
+-  OS.flush();
+-  return S;
+-}
+-
+-bool isIdentifierChar(char C) {
+-  return std::isalnum(static_cast<unsigned char>(C)) || C == '_' ||
+-         C == '.' || C == '$' || C == '-';
+-}
+-
+-void replaceToken(std::string &Text, const std::string &From,
+-                  const std::string &To) {
+-  if (From.empty() || From == To)
+-    return;
+-  std::size_t Pos = 0;
+-  while ((Pos = Text.find(From, Pos)) != std::string::npos) {
+-    const std::size_t End = Pos + From.size();
+-    const bool LeftOK = Pos == 0 || !isIdentifierChar(Text[Pos - 1]);
+-    const bool RightOK = End >= Text.size() || !isIdentifierChar(Text[End]);
+-    if (LeftOK && RightOK) {
+-      Text.replace(Pos, From.size(), To);
+-      Pos += To.size();
+-    } else {
+-      Pos = End;
+-    }
+-  }
+-}
+-
+-std::string stripDebugAttachments(std::string S) {
+-  // Debug locations do not describe program behavior and are unstable across
+-  // separately compiled revisions. Other metadata is intentionally retained.
+-  const std::vector<std::string> Markers = {", !dbg !", ", !DIAssignID !"};
+-  for (const std::string &Marker : Markers) {
+-    std::size_t Pos = 0;
+-    while ((Pos = S.find(Marker, Pos)) != std::string::npos) {
+-      std::size_t End = Pos + Marker.size();
+-      while (End < S.size() && std::isdigit(static_cast<unsigned char>(S[End])))
+-        ++End;
+-      S.erase(Pos, End - Pos);
+-    }
+-  }
+-  return S;
+-}
+-
+-struct BlockIds {
+-  std::unordered_map<const BasicBlock *, unsigned> IDs;
+-  unsigned get(const BasicBlock *BB) const {
+-    auto It = IDs.find(BB);
+-    return It == IDs.end() ? 0U : It->second;
+-  }
+-};
+-
+-struct InstPairing {
+-  enum class Kind { Match, Delete, Add };
+-  Kind K;
+-  Instruction *Before = nullptr;
+-  Instruction *After = nullptr;
+-};
+-
+-struct BlockPairing {
+-  BasicBlock *Before = nullptr;
+-  BasicBlock *After = nullptr;
+-  unsigned PatchID = 0;
+-};
+-
+-std::vector<Instruction *> semanticInstructions(BasicBlock &BB) {
+-  std::vector<Instruction *> Out;
+-  for (Instruction &I : BB) {
+-    if (llvm::isa<llvm::DbgInfoIntrinsic>(&I))
++std::string signature(Function &F) { return typeKey(F.getFunctionType()); }
++std::string attributes(Function &F) {
++  std::string R;
++  raw_string_ostream OS(R);
++  F.getAttributes().print(OS);
++  OS << " cc=" << F.getCallingConv();
++  return OS.str();
++}
++std::string label(const Value *V) {
++  if (auto *I = dyn_cast<Instruction>(V)) {
++    unsigned N = 0;
++    for (auto &J : *I->getParent()) {
++      if (&J == I)
++        break;
++      ++N;
++    }
++    unsigned B = 0;
++    for (auto &BB : *I->getFunction()) {
++      if (&BB == I->getParent())
++        break;
++      ++B;
++    }
++    return "b" + std::to_string(B) + ":i" + std::to_string(N);
++  }
++  if (auto *A = dyn_cast<Argument>(V))
++    return "arg" + std::to_string(A->getArgNo());
++  return operandText(V);
++}
++std::string blockLabel(const Value *V) {
++  if (auto *I = dyn_cast<Instruction>(V)) {
++    unsigned N = 0;
++    for (auto &BB : *I->getFunction()) {
++      if (&BB == I->getParent())
++        break;
++      ++N;
++    }
++    return "b" + std::to_string(N);
++  }
++  return "";
++}
++void record(Function &F, Function &After, FunctionMatch &M, DiffStats &S) {
++  for (auto &K : M.values) {
++    MatchDiagnostic D;
++    D.function = F.getName().str();
++    {
++      raw_string_ostream X(D.beforeIR), Y(D.afterIR);
++      K.second->print(X);
++      K.first->print(Y);
++    }
++    D.kind = isa<Argument>(K.first) ? "argument" : "instruction";
++    D.before = label(K.second);
++    D.after = label(K.first);
++    D.beforeBlock = blockLabel(K.second);
++    D.afterBlock = blockLabel(K.first);
++    D.reason = M.evidence.at(K.first).reason;
++    D.score = M.evidence.at(K.first).score;
++    D.typeCompatible =
++        typeKey(K.first->getType()) == typeKey(K.second->getType());
++    if (auto *YP = dyn_cast<PHINode>(K.first)) {
++      auto *XP = cast<PHINode>(K.second);
++      for (unsigned n = 0; n < YP->getNumIncomingValues(); ++n) {
++        auto T = M.blocks.find(YP->getIncomingBlock(n));
++        if (T == M.blocks.end()) {
++          ++D.operandUnknown;
++          continue;
++        }
++        bool Found = false, Agree = false, Known = false;
++        for (unsigned j = 0; j < XP->getNumIncomingValues(); ++j)
++          if (XP->getIncomingBlock(j) == T->second) {
++            Found = true;
++            auto *XV = XP->getIncomingValue(j), *YV = YP->getIncomingValue(n);
++            auto V = M.values.find(YV);
++            if (isa<Constant>(XV) && isa<Constant>(YV)) {
++              Known = true;
++              Agree |= operandText(XV) == operandText(YV);
++            } else if (V != M.values.end()) {
++              Known = true;
++              Agree |= V->second == XV;
++            }
++          }
++        if (Agree)
++          ++D.operandAgreements;
++        else if (!Found || Known)
++          ++D.operandConflicts;
++        else
++          ++D.operandUnknown;
++      }
++      S.diagnostics.push_back(D);
+       continue;
+-    Out.push_back(&I);
+-  }
+-  return Out;
+-}
+-
+-std::string opcode(const Instruction &I) { return I.getOpcodeName(); }
+-
+-int instructionSimilarity(const Instruction &A, const Instruction &B) {
+-  if (A.getOpcode() != B.getOpcode())
+-    return -100;
+-
+-  int Score = 10;
+-  if (typeString(A.getType()) == typeString(B.getType()))
+-    Score += 3;
+-  if (A.getNumOperands() == B.getNumOperands())
+-    Score += 2;
+-  if (instructionString(A) == instructionString(B))
+-    Score += 3;
+-
+-  if (const auto *AI = llvm::dyn_cast<llvm::ICmpInst>(&A)) {
+-    const auto *BI = llvm::dyn_cast<llvm::ICmpInst>(&B);
+-    if (BI && AI->getPredicate() == BI->getPredicate())
+-      Score += 2;
+-  }
+-  if (const auto *AI = llvm::dyn_cast<llvm::FCmpInst>(&A)) {
+-    const auto *BI = llvm::dyn_cast<llvm::FCmpInst>(&B);
+-    if (BI && AI->getPredicate() == BI->getPredicate())
+-      Score += 2;
+-  }
+-  if (const auto *AC = llvm::dyn_cast<llvm::CallBase>(&A)) {
+-    const auto *BC = llvm::dyn_cast<llvm::CallBase>(&B);
+-    if (BC && AC->getCalledFunction() && BC->getCalledFunction() &&
+-        AC->getCalledFunction()->getName() ==
+-            BC->getCalledFunction()->getName())
+-      Score += 3;
+-  }
+-
+-  const unsigned Common = std::min(A.getNumOperands(), B.getNumOperands());
+-  for (unsigned I = 0; I < Common; ++I) {
+-    if (typeString(A.getOperand(I)->getType()) ==
+-        typeString(B.getOperand(I)->getType()))
+-      ++Score;
+-  }
+-  return Score;
+-}
+-
+-std::vector<InstPairing> alignInstructions(BasicBlock &Before,
+-                                           BasicBlock &After) {
+-  auto A = semanticInstructions(Before);
+-  auto B = semanticInstructions(After);
+-  const int Gap = 7;
+-  const std::size_t N = A.size();
+-  const std::size_t M = B.size();
+-  std::vector<std::vector<int>> DP(N + 1, std::vector<int>(M + 1, 0));
+-  std::vector<std::vector<unsigned char>> Prev(
+-      N + 1, std::vector<unsigned char>(M + 1, 0));
+-
+-  for (std::size_t I = 1; I <= N; ++I) {
+-    DP[I][0] = DP[I - 1][0] - Gap;
+-    Prev[I][0] = 1; // delete
+-  }
+-  for (std::size_t J = 1; J <= M; ++J) {
+-    DP[0][J] = DP[0][J - 1] - Gap;
+-    Prev[0][J] = 2; // add
+-  }
+-
+-  for (std::size_t I = 1; I <= N; ++I) {
+-    for (std::size_t J = 1; J <= M; ++J) {
+-      const int Sim = instructionSimilarity(*A[I - 1], *B[J - 1]);
+-      const int Diag = Sim > 0 ? DP[I - 1][J - 1] + Sim : -100000;
+-      const int Del = DP[I - 1][J] - Gap;
+-      const int Add = DP[I][J - 1] - Gap;
+-      if (Diag >= Del && Diag >= Add) {
+-        DP[I][J] = Diag;
+-        Prev[I][J] = 0;
+-      } else if (Del >= Add) {
+-        DP[I][J] = Del;
+-        Prev[I][J] = 1;
++    }
++    if (auto *Y = dyn_cast<Instruction>(K.first))
++      if (auto *X = dyn_cast<Instruction>(K.second))
++        for (unsigned n = 0;
++             n < std::min(X->getNumOperands(), Y->getNumOperands()); ++n) {
++          auto *XV = X->getOperand(n), *YV = Y->getOperand(n);
++          if (isa<BasicBlock>(XV) && isa<BasicBlock>(YV)) {
++            auto T = M.blocks.find(cast<BasicBlock>(YV));
++            if (T == M.blocks.end())
++              ++D.operandUnknown;
++            else if (T->second == XV)
++              ++D.operandAgreements;
++            else
++              ++D.operandConflicts;
++          } else if (isa<Constant>(XV) && isa<Constant>(YV)) {
++            if (operandText(XV) == operandText(YV))
++              ++D.operandAgreements;
++            else
++              ++D.operandConflicts;
++          } else {
++            auto T = M.values.find(YV);
++            if (T == M.values.end())
++              ++D.operandUnknown;
++            else if (T->second == XV)
++              ++D.operandAgreements;
++            else
++              ++D.operandConflicts;
++          }
++        }
++    S.diagnostics.push_back(D);
++  }
++  std::set<const Value *> Paired;
++  for (auto &K : M.values)
++    Paired.insert(K.second);
++  for (auto &BB : F)
++    for (auto &I : BB)
++      if (!Paired.count(&I)) {
++        MatchDiagnostic D;
++        D.function = F.getName().str();
++        D.kind = "unmatched-before";
++        D.before = label(&I);
++        D.beforeBlock = blockLabel(&I);
++        D.reason = "no-unambiguous-compatible-candidate";
++        S.diagnostics.push_back(D);
++      }
++  for (auto &BB : After)
++    for (auto &I : BB)
++      if (!M.values.count(&I)) {
++        MatchDiagnostic D;
++        D.function = F.getName().str();
++        D.kind = "unmatched-after";
++        D.after = label(&I);
++        D.afterBlock = blockLabel(&I);
++        D.reason = "no-unambiguous-compatible-candidate";
++        S.diagnostics.push_back(D);
++      }
++  for (auto &K : M.blocks) {
++    MatchDiagnostic D;
++    D.function = F.getName().str();
++    D.kind = "block";
++    D.before = blockLabel(K.second->getTerminator());
++    D.after = blockLabel(K.first->getTerminator());
++    D.reason = "anchor-or-cfg-global-assignment";
++    S.diagnostics.push_back(D);
++  }
++  for (auto &K : M.regions) {
++    MatchDiagnostic D;
++    D.function = F.getName().str();
++    D.kind = "region";
++    D.before = blockLabel(K.first->getTerminator());
++    D.after = blockLabel(K.second->getTerminator());
++    D.reason = "cross-block-instruction-membership";
++    S.diagnostics.push_back(D);
++  }
++}
++void applyNames(Function &A, Function &B, FunctionMatch &M) {
++  nameBefore(A);
++  std::map<const Value *, std::string> Names;
++  std::set<std::string> Reserved;
++  for (auto &X : A.args())
++    Reserved.insert(X.getName().str());
++  for (auto &BB : A)
++    Reserved.insert(BB.getName().str());
++  for (auto &K : M.values)
++    if (K.second->hasName())
++      Reserved.insert(K.second->getName().str());
++  for (auto &K : M.values)
++    if (!K.first->getType()->isVoidTy())
++      Names[K.first] = K.second->getName().str();
++  unsigned Next = A.size();
++  for (auto &BB : B) {
++    auto T = M.blocks.find(&BB);
++    Names[&BB] = T == M.blocks.end() ? "bb" + std::to_string(Next++)
++                                     : T->second->getName().str();
++    Reserved.insert(Names[&BB]);
++  }
++  unsigned N = 0;
++  auto Assign = [&](Value &V) {
++    if (V.getType()->isVoidTy())
++      return;
++    if (!Names.count(&V)) {
++      std::string S = V.hasName() ? V.getName().str() : "";
++      if (S.empty() || Reserved.count(S) || StringRef(S).starts_with("bb"))
++        do {
++          S = "new" + std::to_string(N++);
++        } while (Reserved.count(S));
++      Names[&V] = S;
++      Reserved.insert(S);
++    }
++  };
++  for (auto &X : B.args())
++    Assign(X);
++  for (auto &BB : B)
++    for (auto &I : BB)
++      Assign(I);
++  N = 0;
++  for (auto &X : B.args())
++    X.setName("patch.tmp.arg." + std::to_string(N++));
++  for (auto &BB : B) {
++    BB.setName("patch.tmp.block." + std::to_string(N++));
++    for (auto &I : BB)
++      if (!I.getType()->isVoidTy())
++        I.setName("patch.tmp.inst." + std::to_string(N++));
++  }
++  for (auto &K : Names)
++    const_cast<Value *>(K.first)->setName(K.second);
++  sortPhi(A);
++  sortPhi(B);
++  if (verifyFunction(A, &errs()) || verifyFunction(B, &errs()))
++    throw std::runtime_error("canonical naming failed LLVM Verifier");
++}
++std::string diffFunction(Function &A, Function &B, DiffStats &S,
++                         const DiffOptions &O) {
++  ++S.functionsCompared;
++  auto M = matchFunction(A, B);
++  S.blocksMatched += M.blocks.size();
++  if (O.diagnostics)
++    record(A, B, M, S);
++  applyNames(A, B, M);
++  Serializer AS(*A.getParent()), BS(*B.getParent());
++  std::map<const Value *, const Value *> Reverse;
++  for (auto &K : M.values)
++    Reverse[K.second] = K.first;
++  // Pure instruction placement is representation noise; memory/call ordering is
++  // observable.
++  std::set<const Instruction *> EffectMoved;
++  auto Effect = [](const Instruction &I) {
++    return I.mayReadOrWriteMemory() || I.mayHaveSideEffects();
++  };
++  for (auto &K : M.values)
++    if (auto *Y = dyn_cast<Instruction>(K.first))
++      if (auto *X = dyn_cast<Instruction>(K.second))
++        if (Effect(*X) || Effect(*Y)) {
++          auto T = M.blocks.find(Y->getParent());
++          if (T == M.blocks.end() || T->second != X->getParent())
++            EffectMoved.insert(Y);
++        }
++  for (auto &BP : M.blocks) {
++    std::map<const Instruction *, unsigned> Position;
++    unsigned N = 0;
++    for (auto &I : *BP.second)
++      if (Effect(I))
++        Position[&I] = N++;
++    std::vector<std::pair<const Instruction *, unsigned>> Seq;
++    for (auto &I : *BP.first)
++      if (Effect(I)) {
++        auto T = M.values.find(&I);
++        if (T != M.values.end())
++          if (auto *X = dyn_cast<Instruction>(T->second))
++            if (Position.count(X))
++              Seq.emplace_back(&I, Position[X]);
++      }
++    unsigned Max = 0;
++    bool First = true;
++    for (auto &K : Seq) {
++      if (!First && K.second < Max)
++        EffectMoved.insert(K.first);
++      Max = std::max(Max, K.second);
++      First = false;
++    }
++    unsigned Min = ~0U;
++    for (auto It = Seq.rbegin(); It != Seq.rend(); ++It) {
++      if (It->second > Min)
++        EffectMoved.insert(It->first);
++      Min = std::min(Min, It->second);
++    }
++  }
++  std::set<const Instruction *> Candidates, UsedInline;
++  if (O.inlineExpressions)
++    for (auto &BB : B)
++      for (auto &I : BB)
++        if (!M.values.count(&I) && I.hasOneUse() && !I.mayReadOrWriteMemory() &&
++            !I.mayHaveSideEffects() && !I.hasMetadata() &&
++            (isa<BinaryOperator>(I) || isa<GetElementPtrInst>(I) ||
++             isa<CastInst>(I) || isa<CmpInst>(I) || isa<SelectInst>(I))) {
++          auto *User = dyn_cast<Instruction>(*I.user_begin());
++          if (User && User->getParent() == I.getParent())
++            Candidates.insert(&I);
++        }
++  InlineRepresentation Compact(BS, Candidates, O.maxInlineDepth);
++  std::map<const Instruction *, std::string> AfterText;
++  for (auto &BB : B)
++    for (auto &I : BB)
++      if (!Candidates.count(&I))
++        AfterText[&I] = Compact.instruction(I, UsedInline);
++  for (auto &BB : B)
++    for (auto &I : BB)
++      if (!AfterText.count(&I)) {
++        if (UsedInline.count(&I))
++          AfterText[&I] = BS.instruction(I);
++        else
++          AfterText[&I] = Compact.instruction(I, UsedInline);
++      }
++  std::map<std::string, std::vector<std::string>> Lines;
++  std::vector<std::string> Order;
++  std::set<std::string> Seen;
++  auto Add = [&](const BasicBlock *BB, char Mark, const std::string &Text) {
++    auto N = BB->getName().str();
++    if (Seen.insert(N).second)
++      Order.push_back(N);
++    Lines[N].push_back(std::string(1, Mark) + " " + Text);
++  };
++  for (auto &BB : A)
++    for (auto &I : BB) {
++      auto T = Reverse.find(&I);
++      if (T == Reverse.end()) {
++        ++S.instructionsDeleted;
++        Add(&BB, '-', AS.instruction(I));
+       } else {
+-        DP[I][J] = Add;
+-        Prev[I][J] = 2;
+-      }
+-    }
+-  }
+-
+-  std::vector<InstPairing> Reverse;
+-  std::size_t I = N;
+-  std::size_t J = M;
+-  while (I > 0 || J > 0) {
+-    const unsigned char P = Prev[I][J];
+-    if (I > 0 && J > 0 && P == 0) {
+-      Reverse.push_back({InstPairing::Kind::Match, A[I - 1], B[J - 1]});
+-      --I;
+-      --J;
+-    } else if (I > 0 && (J == 0 || P == 1)) {
+-      Reverse.push_back({InstPairing::Kind::Delete, A[I - 1], nullptr});
+-      --I;
+-    } else {
+-      Reverse.push_back({InstPairing::Kind::Add, nullptr, B[J - 1]});
+-      --J;
+-    }
+-  }
+-  std::reverse(Reverse.begin(), Reverse.end());
+-  return Reverse;
+-}
+-
+-struct BlockFeatures {
+-  std::map<unsigned, unsigned> Opcodes;
+-  std::string Terminator;
+-  unsigned Size = 0;
+-  unsigned PhiCount = 0;
+-  unsigned PredCount = 0;
+-  unsigned SuccCount = 0;
+-  std::string Name;
+-};
+-
+-BlockFeatures features(BasicBlock &BB) {
+-  BlockFeatures F;
+-  F.Name = BB.getName().str();
+-  for (Instruction &I : BB) {
+-    if (llvm::isa<llvm::DbgInfoIntrinsic>(&I))
++        ++S.instructionsMatched;
++        auto *J = cast<Instruction>(T->second);
++        auto X = AS.instruction(I), Y = AfterText[J];
++        if (X != Y || EffectMoved.count(J)) {
++          ++S.instructionsModified;
++          Add(&BB, '-', X);
++          Add(&BB, '+', Y);
++        }
++      }
++    }
++  for (auto &BB : B)
++    for (auto &I : BB)
++      if (!M.values.count(&I)) {
++        ++S.instructionsAdded;
++        if (UsedInline.count(&I))
++          ++S.expressionsInlined;
++        else
++          Add(&BB, '+', AfterText[&I]);
++      }
++  // Include unchanged context only when requested. Membership changes remain
++  // invisible by default.
++  if (O.context)
++    for (auto &BB : A) {
++      auto N = BB.getName().str();
++      if (!Lines.count(N))
++        continue;
++      std::vector<Instruction *> V;
++      for (auto &I : BB)
++        V.push_back(&I);
++      std::set<unsigned> Include;
++      for (unsigned n = 0; n < V.size(); ++n) {
++        auto T = Reverse.find(V[n]);
++        bool Edit = T == Reverse.end() ||
++                    AS.instruction(*V[n]) !=
++                        BS.instruction(*cast<Instruction>(T->second));
++        if (Edit)
++          for (unsigned j = n > O.context ? n - O.context : 0;
++               j < std::min<unsigned>(V.size(), n + O.context + 1); ++j)
++            Include.insert(j);
++      }
++      for (auto n : Include) {
++        auto T = Reverse.find(V[n]);
++        if (T != Reverse.end() &&
++            AS.instruction(*V[n]) ==
++                BS.instruction(*cast<Instruction>(T->second)))
++          Lines[N].push_back("  " + AS.instruction(*V[n]));
++      }
++    }
++  std::string Body;
++  if (signature(A) != signature(B))
++    Body =
++        "- signature " + signature(A) + "\n+ signature " + signature(B) + "\n";
++  // Identical function types may still reorder same-typed parameters.
++  if (signature(A) == signature(B)) {
++    std::string X, Y;
++    for (auto &Arg : A.args())
++      X += operandText(&Arg) + ",";
++    for (auto &Arg : B.args())
++      Y += operandText(&Arg) + ",";
++    if (X != Y)
++      Body += "- parameters " + X + "\n+ parameters " + Y + "\n";
++  }
++  if (attributes(A) != attributes(B))
++    Body += "- attributes " + attributes(A) + "\n+ attributes " +
++            attributes(B) + "\n";
++  for (auto &N : Order) {
++    Body += "@@ " + N + "\n";
++    for (auto &L : Lines[N])
++      Body += L + "\n";
++    Body += "\n";
++  }
++  return Body.empty() ? "" : "FUNC @" + A.getName().str() + "\n" + Body;
++}
++std::string full(Function &F, char Mark, DiffStats &S) {
++  nameBefore(F);
++  sortPhi(F);
++  Serializer Render(*F.getParent());
++  std::string R = "FUNC @" + F.getName().str() + "\n" + Mark +
++                  (F.isDeclaration() ? " declare " : " define ") +
++                  signature(F) + "\n";
++  for (auto &BB : F) {
++    R += "@@ " + BB.getName().str() + "\n";
++    for (auto &I : BB) {
++      R += std::string(1, Mark) + " " + Render.instruction(I) + "\n";
++      if (Mark == '+')
++        ++S.instructionsAdded;
++      else
++        ++S.instructionsDeleted;
++    }
++  }
++  return R + "\n";
++}
++std::string globals(Module &A, Module &B, const DiffOptions &O) {
++  Serializer AS(A), BS(B);
++  auto AG = referencedGlobals(A, O.functions),
++       BG = referencedGlobals(B, O.functions);
++  std::set<std::string> Related;
++  for (auto *G : AG)
++    Related.insert(G->getName().str());
++  for (auto *G : BG)
++    Related.insert(G->getName().str());
++  std::string R;
++  if (A.getDataLayoutStr() != B.getDataLayoutStr())
++    R = "MODULE\n- target datalayout = \"" + A.getDataLayoutStr() +
++        "\"\n+ target datalayout = \"" + B.getDataLayoutStr() + "\"\n";
++  if (A.getTargetTriple() != B.getTargetTriple()) {
++    if (R.empty())
++      R = "MODULE\n";
++    R += "- target triple = \"" + A.getTargetTriple() +
++         "\"\n+ target triple = \"" + B.getTargetTriple() + "\"\n";
++  }
++  for (auto &N : Related) {
++    auto *X = A.getNamedGlobal(N), *Y = B.getNamedGlobal(N);
++    std::string XS = X ? AS.global(*X) : "", YS = Y ? BS.global(*Y) : "";
++    if (XS == YS)
+       continue;
+-    ++F.Size;
+-    ++F.Opcodes[I.getOpcode()];
+-    if (llvm::isa<llvm::PHINode>(&I))
+-      ++F.PhiCount;
+-  }
+-  if (Instruction *T = BB.getTerminator())
+-    F.Terminator = T->getOpcodeName();
+-  F.PredCount = static_cast<unsigned>(llvm::pred_size(&BB));
+-  F.SuccCount = static_cast<unsigned>(llvm::succ_size(&BB));
+-  return F;
+-}
+-
+-int blockSimilarity(BasicBlock &A, BasicBlock &B) {
+-  const BlockFeatures FA = features(A);
+-  const BlockFeatures FB = features(B);
+-  int Score = 0;
+-  if (!FA.Terminator.empty() && FA.Terminator == FB.Terminator)
+-    Score += 8;
+-  else if (!FA.Terminator.empty() && !FB.Terminator.empty())
+-    Score -= 3;
+-
+-  unsigned Shared = 0;
+-  for (const auto &KV : FA.Opcodes) {
+-    auto It = FB.Opcodes.find(KV.first);
+-    if (It != FB.Opcodes.end())
+-      Shared += std::min(KV.second, It->second);
+-  }
+-  Score += static_cast<int>(std::min(Shared, 8U) * 2U);
+-  const unsigned SizeDelta = FA.Size > FB.Size ? FA.Size - FB.Size
+-                                                : FB.Size - FA.Size;
+-  Score += std::max(0, 5 - static_cast<int>(std::min(SizeDelta, 5U)));
+-  if (FA.PhiCount == FB.PhiCount)
+-    Score += 2;
+-  if (FA.PredCount == FB.PredCount)
+-    ++Score;
+-  if (FA.SuccCount == FB.SuccCount)
+-    ++Score;
+-  if (!FA.Name.empty() && FA.Name == FB.Name)
+-    ++Score; // Weak hint only; structural evidence dominates.
+-  return Score;
+-}
+-
+-std::vector<int> matchBlocks(Function &Before, Function &After) {
+-  std::vector<BasicBlock *> A;
+-  std::vector<BasicBlock *> B;
+-  for (BasicBlock &BB : Before)
+-    A.push_back(&BB);
+-  for (BasicBlock &BB : After)
+-    B.push_back(&BB);
+-
+-  struct Candidate {
+-    int Score;
+-    unsigned AI;
+-    unsigned BI;
+-  };
+-  std::vector<Candidate> Candidates;
+-  for (unsigned I = 0; I < A.size(); ++I) {
+-    for (unsigned J = 0; J < B.size(); ++J) {
+-      Candidates.push_back({blockSimilarity(*A[I], *B[J]), I, J});
+-    }
+-  }
+-  std::sort(Candidates.begin(), Candidates.end(),
+-            [](const Candidate &X, const Candidate &Y) {
+-              if (X.Score != Y.Score)
+-                return X.Score > Y.Score;
+-              if (X.AI != Y.AI)
+-                return X.AI < Y.AI;
+-              return X.BI < Y.BI;
++    if (R.empty())
++      R = "MODULE\n";
++    if (X)
++      R += "- " + XS + "\n";
++    if (Y)
++      R += "+ " + YS + "\n";
++  }
++  // Types are already printed on uses. Module mode retains standalone
++  // identified type changes.
++  {
++    std::map<std::string, std::string> X, Y;
++    auto Types = [&](Module &M, const std::set<const GlobalVariable *> &G,
++                     std::map<std::string, std::string> &Out) {
++      std::set<Type *> Seen;
++      std::function<void(Type *)> Visit = [&](Type *T) {
++        if (!Seen.insert(T).second)
++          return;
++        if (auto *S = dyn_cast<StructType>(T))
++          if (S->hasName())
++            Out[S->getName().str()] = typeKey(S);
++        for (auto *Sub : T->subtypes())
++          Visit(Sub);
++      };
++      if (O.functions.empty()) {
++        for (auto *T : M.getIdentifiedStructTypes())
++          Visit(T);
++      } else {
++        for (auto &N : O.functions)
++          if (auto *F = M.getFunction(N)) {
++            Visit(F->getFunctionType());
++            for (auto &BB : *F)
++              for (auto &I : BB) {
++                Visit(I.getType());
++                for (auto &V : I.operands())
++                  Visit(V->getType());
++                if (auto *P = dyn_cast<GetElementPtrInst>(&I))
++                  Visit(P->getSourceElementType());
++                if (auto *P = dyn_cast<AllocaInst>(&I))
++                  Visit(P->getAllocatedType());
++              }
++          }
++        for (auto *P : G)
++          Visit(P->getValueType());
++      }
++    };
++    Types(A, AG, X);
++    Types(B, BG, Y);
++    std::set<std::string> N;
++    for (auto &K : X)
++      N.insert(K.first);
++    for (auto &K : Y)
++      N.insert(K.first);
++    for (auto &K : N)
++      if (X[K] != Y[K]) {
++        if (R.empty())
++          R = "MODULE\n";
++        if (X.count(K) && !X[K].empty())
++          R += "- " + X[K] + "\n";
++        if (Y.count(K) && !Y[K].empty())
++          R += "+ " + Y[K] + "\n";
++      }
++  }
++  return R;
++}
++} // namespace
++std::string generatePatchIR(Module &Before, Module &After, const DiffOptions &O,
++                            DiffStats &S) {
++  S = DiffStats{};
++  if (verifyModule(Before, &errs()) || verifyModule(After, &errs()))
++    throw std::runtime_error("PatchIR inputs must pass LLVM Verifier");
++  auto A = CloneModule(Before), B = CloneModule(After);
++  normalizeModule(*A);
++  normalizeModule(*B);
++  matchGlobalNames(*A, *B);
++  std::string R = globals(*A, *B, O);
++  std::set<std::string> Names;
++  if (O.functions.empty()) {
++    for (auto &F : *A)
++      Names.insert(F.getName().str());
++    for (auto &F : *B)
++      Names.insert(F.getName().str());
++  } else
++    Names.insert(O.functions.begin(), O.functions.end());
++  for (auto &N : Names) {
++    auto *X = A->getFunction(N), *Y = B->getFunction(N);
++    if (!X && !Y)
++      continue;
++    if (!X) {
++      ++S.functionsAdded;
++      R += full(*Y, '+', S);
++      continue;
++    }
++    if (!Y) {
++      ++S.functionsDeleted;
++      R += full(*X, '-', S);
++      continue;
++    }
++    if (X->isDeclaration() && Y->isDeclaration() &&
++        signature(*X) == signature(*Y) && attributes(*X) != attributes(*Y)) {
++      R += "FUNC @" + N + "\n- attributes " + attributes(*X) +
++           "\n+ attributes " + attributes(*Y) + "\n\n";
++      continue;
++    }
++    if (X->isDeclaration() || Y->isDeclaration()) {
++      if (X->isDeclaration() == Y->isDeclaration() &&
++          signature(*X) == signature(*Y) && attributes(*X) == attributes(*Y))
++        continue;
++      R += full(*X, '-', S) + full(*Y, '+', S);
++      continue;
++    }
++    R += diffFunction(*X, *Y, S, O);
++  }
++  // Dependency declarations carry ABI/optimizer semantics without pulling in
++  // callee bodies.
++  if (!O.functions.empty()) {
++    std::set<std::string> Deps;
++    auto Collect = [&](Module &M) {
++      std::set<const Value *> Seen;
++      std::function<void(const Value *)> Visit = [&](const Value *V) {
++        if (!Seen.insert(V).second)
++          return;
++        if (auto *F = dyn_cast<Function>(V)) {
++          Deps.insert(F->getName().str());
++          return;
++        }
++        if (auto *U = dyn_cast<User>(V))
++          for (auto &O : U->operands())
++            Visit(O);
++      };
++      for (auto &N : O.functions)
++        if (auto *F = M.getFunction(N))
++          for (auto &BB : *F)
++            for (auto &I : BB)
++              for (auto &V : I.operands())
++                Visit(V);
++    };
++    Collect(*A);
++    Collect(*B);
++    for (auto &N : Deps)
++      if (!Names.count(N)) {
++        auto *X = A->getFunction(N), *Y = B->getFunction(N);
++        if (!X || !Y || signature(*X) != signature(*Y) ||
++            attributes(*X) != attributes(*Y)) {
++          R += "FUNC @" + N + "\n";
++          if (X)
++            R += "- declare " + signature(*X) + " " + attributes(*X) + "\n";
++          if (Y)
++            R += "+ declare " + signature(*Y) + " " + attributes(*Y) + "\n";
++          R += "\n";
++        }
++      }
++  }
++  std::sort(S.diagnostics.begin(), S.diagnostics.end(),
++            [](const auto &X, const auto &Y) {
++              return std::tie(X.function, X.kind, X.before, X.after) <
++                     std::tie(Y.function, Y.kind, Y.before, Y.after);
+             });
+-
+-  std::vector<int> AfterToBefore(B.size(), -1);
+-  std::vector<bool> UsedA(A.size(), false);
+-  std::vector<bool> UsedB(B.size(), false);
+-  for (const Candidate &C : Candidates) {
+-    if (C.Score < 7)
+-      break;
+-    if (!UsedA[C.AI] && !UsedB[C.BI]) {
+-      UsedA[C.AI] = true;
+-      UsedB[C.BI] = true;
+-      AfterToBefore[C.BI] = static_cast<int>(C.AI);
+-    }
+-  }
+-  return AfterToBefore;
+-}
+-
+-bool isInlineSafe(const Instruction &I) {
+-  if (I.mayHaveSideEffects())
+-    return false;
+-  return llvm::isa<GetElementPtrInst>(I) ||
+-         llvm::isa<BinaryOperator>(I) || llvm::isa<CastInst>(I) ||
+-         llvm::isa<CmpInst>(I) || llvm::isa<SelectInst>(I);
+-}
+-
+-std::string renderExpression(const Value *V, const BlockIds &IDs,
+-                             const std::unordered_map<const Value *,
+-                                                      std::string> &ValueNames,
+-                             const std::unordered_set<const Instruction *> &Candidates,
+-                             std::unordered_set<const Instruction *> &UsedInline,
+-                             unsigned Depth, unsigned MaxDepth);
+-
+-std::string renderValue(const Value *V, const BlockIds &IDs,
+-                        const std::unordered_map<const Value *, std::string> &ValueNames,
+-                        const std::unordered_set<const Instruction *> &Candidates,
+-                        std::unordered_set<const Instruction *> &UsedInline,
+-                        unsigned Depth, unsigned MaxDepth) {
+-  if (const auto *BB = llvm::dyn_cast<BasicBlock>(V))
+-    return "%bb" + std::to_string(IDs.get(BB));
+-
+-  auto NameIt = ValueNames.find(V);
+-  if (NameIt != ValueNames.end())
+-    return NameIt->second;
+-
+-  if (const auto *I = llvm::dyn_cast<Instruction>(V)) {
+-    if (Candidates.count(I) && Depth < MaxDepth && I->getNumUses() == 1) {
+-      std::unordered_set<const Instruction *> NestedUsed;
+-      std::string Expr = renderExpression(V, IDs, ValueNames, Candidates,
+-                                          NestedUsed, Depth, MaxDepth);
+-      if (!Expr.empty()) {
+-        UsedInline.insert(NestedUsed.begin(), NestedUsed.end());
+-        UsedInline.insert(I);
+-        return Expr;
+-      }
+-    }
+-  }
+-  return valueOperand(V);
+-}
+-
+-std::string renderExpression(const Value *V, const BlockIds &IDs,
+-                             const std::unordered_map<const Value *,
+-                                                      std::string> &ValueNames,
+-                             const std::unordered_set<const Instruction *> &Candidates,
+-                             std::unordered_set<const Instruction *> &UsedInline,
+-                             unsigned Depth, unsigned MaxDepth) {
+-  const auto *I = llvm::dyn_cast<Instruction>(V);
+-  if (!I || !isInlineSafe(*I) || Depth >= MaxDepth)
+-    return {};
+-
+-  auto Arg = [&](unsigned N) {
+-    return renderValue(I->getOperand(N), IDs, ValueNames, Candidates,
+-                       UsedInline, Depth + 1, MaxDepth);
+-  };
+-  std::string Out;
+-
+-  if (const auto *GEP = llvm::dyn_cast<GetElementPtrInst>(I)) {
+-    Out = "gep";
+-    if (GEP->isInBounds())
+-      Out += " inbounds";
+-    Out += " " + typeString(GEP->getSourceElementType()) + "(";
+-    for (unsigned N = 0; N < GEP->getNumOperands(); ++N) {
+-      if (N)
+-        Out += ", ";
+-      Out += Arg(N);
+-    }
+-    Out += ")";
+-  } else if (const auto *BO = llvm::dyn_cast<BinaryOperator>(I)) {
+-    Out = BO->getOpcodeName();
+-    if (BO->hasNoSignedWrap())
+-      Out += " nsw";
+-    if (BO->hasNoUnsignedWrap())
+-      Out += " nuw";
+-    if (BO->isExact())
+-      Out += " exact";
+-    Out += " " + typeString(BO->getType()) + "(" + Arg(0) + ", " + Arg(1) + ")";
+-  } else if (const auto *CI = llvm::dyn_cast<llvm::ICmpInst>(I)) {
+-    Out = "icmp ";
+-    Out += llvm::CmpInst::getPredicateName(CI->getPredicate()).str();
+-    Out += " " + typeString(CI->getOperand(0)->getType()) + "(" + Arg(0) +
+-           ", " + Arg(1) + ")";
+-  } else if (const auto *CF = llvm::dyn_cast<llvm::FCmpInst>(I)) {
+-    Out = "fcmp ";
+-    Out += llvm::CmpInst::getPredicateName(CF->getPredicate()).str();
+-    Out += " " + typeString(CF->getOperand(0)->getType()) + "(" + Arg(0) +
+-           ", " + Arg(1) + ")";
+-  } else if (const auto *Cast = llvm::dyn_cast<CastInst>(I)) {
+-    Out = Cast->getOpcodeName();
+-    Out += " " + typeString(Cast->getSrcTy()) + "(" + Arg(0) + " to " +
+-           typeString(Cast->getDestTy()) + ")";
+-  } else if (const auto *Sel = llvm::dyn_cast<SelectInst>(I)) {
+-    (void)Sel;
+-    Out = "select " + typeString(I->getOperand(0)->getType()) + "(" + Arg(0) +
+-          ", " + Arg(1) + ", " + Arg(2) + ")";
+-  }
+-
+-  // Keep an inline expression only when it is not obviously longer than the
+-  // producer instruction. This is a deterministic size heuristic, not a
+-  // substitute for tokenizer measurements.
+-  if (Out.empty() || Out.size() > instructionString(*I).size() + 12)
+-    return {};
+-  return Out;
+-}
+-
+-std::string renderInstruction(
+-    const Instruction &I, const BlockIds &IDs,
+-    const std::unordered_map<const Value *, std::string> &ValueNames,
+-    const std::unordered_set<const Instruction *> &InlineCandidates,
+-    std::unordered_set<const Instruction *> &UsedInline, unsigned MaxDepth) {
+-  std::string S = stripDebugAttachments(instructionString(I));
+-
+-  // Replace all operands from right to left in terms of LLVM's own printed
+-  // operand spelling. The replacement syntax remains intentionally LLVM-like,
+-  // but may contain compact inline expressions and is not required to parse.
+-  std::vector<std::pair<std::string, std::string>> Replacements;
+-  for (unsigned N = 0; N < I.getNumOperands(); ++N) {
+-    const Value *Operand = I.getOperand(N);
+-    const std::string From = valueOperand(Operand);
+-    const std::string To = renderValue(Operand, IDs, ValueNames,
+-                                       InlineCandidates, UsedInline, 0,
+-                                       MaxDepth);
+-    if (From != To)
+-      Replacements.emplace_back(From, To);
+-  }
+-  std::stable_sort(Replacements.begin(), Replacements.end(),
+-                   [](const auto &A, const auto &B) {
+-                     return A.first.size() > B.first.size();
+-                   });
+-  for (const auto &Replacement : Replacements)
+-    replaceToken(S, Replacement.first, Replacement.second);
+-
+-  auto SelfIt = ValueNames.find(&I);
+-  if (SelfIt != ValueNames.end())
+-    replaceToken(S, valueOperand(&I), SelfIt->second);
+-  return S;
+-}
+-
+-std::string renderInstructionPlain(const Instruction &I, const BlockIds &IDs) {
+-  std::string S = stripDebugAttachments(instructionString(I));
+-  for (unsigned N = 0; N < I.getNumOperands(); ++N) {
+-    if (const auto *BB = llvm::dyn_cast<BasicBlock>(I.getOperand(N))) {
+-      replaceToken(S, valueOperand(BB), "%bb" + std::to_string(IDs.get(BB)));
+-    }
+-  }
+-  return S;
+-}
+-
+-std::string functionHeader(const Function &F) {
+-  return "FUNC @" + F.getName().str();
+-}
+-
+-std::string renderFullFunction(Function &F, const BlockIds &IDs, char Prefix) {
+-  BlockIds EffectiveIDs = IDs;
+-  if (EffectiveIDs.IDs.empty()) {
+-    unsigned Next = 0;
+-    for (BasicBlock &BB : F)
+-      EffectiveIDs.IDs[&BB] = Next++;
+-  }
+-  std::string Out;
+-  for (BasicBlock &BB : F) {
+-    Out += "@@ bb" + std::to_string(EffectiveIDs.get(&BB)) + "\n";
+-    for (Instruction &I : BB) {
+-      if (llvm::isa<llvm::DbgInfoIntrinsic>(&I))
+-        continue;
+-      Out += Prefix;
+-      Out += " ";
+-      Out += renderInstructionPlain(I, EffectiveIDs);
+-      Out += "\n";
+-    }
+-  }
+-  return Out;
+-}
+-
+-std::string diffMatchedBlocks(Function &Before, Function &After,
+-                              const BlockIds &BeforeIDs,
+-                              const BlockIds &AfterIDs,
+-                              const std::vector<BlockPairing> &Pairs,
+-                              std::unordered_map<const Value *, std::string> &ValueNames,
+-                              DiffStats &Stats, const DiffOptions &Options) {
+-  std::string Out;
+-  std::unordered_set<const Instruction *> AllInlineCandidates;
+-  std::vector<std::pair<BlockPairing, std::vector<InstPairing>>> Work;
+-
+-  for (const BlockPairing &BP : Pairs) {
+-    if (!BP.Before || !BP.After)
+-      continue;
+-    auto Ops = alignInstructions(*BP.Before, *BP.After);
+-    for (const InstPairing &Op : Ops) {
+-      if (Op.K == InstPairing::Kind::Match) {
+-        ++Stats.instructionsMatched;
+-        if (!Op.Before->getType()->isVoidTy() &&
+-            !Op.After->getType()->isVoidTy())
+-          ValueNames[Op.After] = valueOperand(Op.Before);
+-      } else if (Op.K == InstPairing::Kind::Add) {
+-        ++Stats.instructionsAdded;
+-        if (Options.inlineExpressions && Op.After->getNumUses() == 1 &&
+-            isInlineSafe(*Op.After))
+-          AllInlineCandidates.insert(Op.After);
+-      } else {
+-        ++Stats.instructionsDeleted;
+-      }
+-    }
+-    Work.emplace_back(BP, std::move(Ops));
+-  }
+-
+-  // Function arguments are positional identities; their printed names are not.
+-  auto BI = Before.arg_begin();
+-  auto AI = After.arg_begin();
+-  for (; BI != Before.arg_end() && AI != After.arg_end(); ++BI, ++AI) {
+-    ValueNames[&*AI] = valueOperand(&*BI);
+-  }
+-
+-  for (const auto &Entry : Work) {
+-    const BlockPairing &BP = Entry.first;
+-    const auto &Ops = Entry.second;
+-    std::unordered_set<const Instruction *> UsedInline;
+-    std::vector<std::string> RenderedAfter(Ops.size());
+-    std::vector<std::string> RenderedBefore(Ops.size());
+-
+-    for (std::size_t I = 0; I < Ops.size(); ++I) {
+-      const InstPairing &Op = Ops[I];
+-      if (Op.Before)
+-        RenderedBefore[I] = renderInstructionPlain(*Op.Before, BeforeIDs);
+-      if (Op.After && (Op.K == InstPairing::Kind::Add ||
+-                       Op.K == InstPairing::Kind::Match)) {
+-        RenderedAfter[I] = renderInstruction(*Op.After, AfterIDs, ValueNames,
+-                                             AllInlineCandidates, UsedInline,
+-                                             Options.maxInlineDepth);
+-      }
+-    }
+-
+-    std::vector<std::string> Lines;
+-    std::vector<bool> IncludeContext(Ops.size(), false);
+-    if (Options.context > 0) {
+-      for (std::size_t I = 0; I < Ops.size(); ++I) {
+-        const bool IsEdit = Ops[I].K != InstPairing::Kind::Match ||
+-                            RenderedBefore[I] != RenderedAfter[I];
+-        if (!IsEdit)
+-          continue;
+-        const std::size_t Begin = I > Options.context ? I - Options.context : 0;
+-        const std::size_t End = std::min(Ops.size(), I + Options.context + 1);
+-        for (std::size_t J = Begin; J < End; ++J)
+-          IncludeContext[J] = true;
+-      }
+-    }
+-    for (std::size_t I = 0; I < Ops.size(); ++I) {
+-      const InstPairing &Op = Ops[I];
+-      switch (Op.K) {
+-      case InstPairing::Kind::Match:
+-        if (RenderedBefore[I] != RenderedAfter[I]) {
+-          Lines.push_back("- " + RenderedBefore[I]);
+-          Lines.push_back("+ " + RenderedAfter[I]);
+-          ++Stats.instructionsModified;
+-        } else if (IncludeContext[I]) {
+-          Lines.push_back("  " + RenderedBefore[I]);
+-        }
+-        break;
+-      case InstPairing::Kind::Delete:
+-        Lines.push_back("- " + RenderedBefore[I]);
+-        break;
+-      case InstPairing::Kind::Add:
+-        if (!UsedInline.count(Op.After))
+-          Lines.push_back("+ " + RenderedAfter[I]);
+-        else
+-          ++Stats.expressionsInlined;
+-        break;
+-      }
+-    }
+-
+-    if (!Lines.empty()) {
+-      Out += "@@ bb" + std::to_string(BP.PatchID) + "\n";
+-      for (const std::string &Line : Lines)
+-        Out += Line + "\n";
+-      Out += "\n";
+-    }
+-  }
+-  return Out;
+-}
+-
+-std::string diffFunction(Function &Before, Function &After,
+-                         DiffStats &Stats, const DiffOptions &Options) {
+-  ++Stats.functionsCompared;
+-  std::vector<BasicBlock *> BeforeBlocks;
+-  std::vector<BasicBlock *> AfterBlocks;
+-  for (BasicBlock &BB : Before)
+-    BeforeBlocks.push_back(&BB);
+-  for (BasicBlock &BB : After)
+-    AfterBlocks.push_back(&BB);
+-
+-  const std::vector<int> AfterToBefore = matchBlocks(Before, After);
+-  std::vector<int> BeforeToAfter(BeforeBlocks.size(), -1);
+-  for (unsigned J = 0; J < AfterToBefore.size(); ++J) {
+-    if (AfterToBefore[J] >= 0)
+-      BeforeToAfter[static_cast<unsigned>(AfterToBefore[J])] =
+-          static_cast<int>(J);
+-  }
+-
+-  BlockIds BeforeIDs;
+-  BlockIds AfterIDs;
+-  for (unsigned I = 0; I < BeforeBlocks.size(); ++I)
+-    BeforeIDs.IDs[BeforeBlocks[I]] = I;
+-
+-  unsigned NextID = static_cast<unsigned>(BeforeBlocks.size());
+-  for (unsigned J = 0; J < AfterBlocks.size(); ++J) {
+-    if (AfterToBefore[J] >= 0)
+-      AfterIDs.IDs[AfterBlocks[J]] =
+-          static_cast<unsigned>(AfterToBefore[J]);
+-    else
+-      AfterIDs.IDs[AfterBlocks[J]] = NextID++;
+-  }
+-
+-  std::vector<BlockPairing> Pairs;
+-  for (unsigned I = 0; I < BeforeBlocks.size(); ++I) {
+-    if (BeforeToAfter[I] >= 0) {
+-      const unsigned J = static_cast<unsigned>(BeforeToAfter[I]);
+-      Pairs.push_back({BeforeBlocks[I], AfterBlocks[J], I});
+-      ++Stats.blocksMatched;
+-    } else {
+-      Pairs.push_back({BeforeBlocks[I], nullptr, I});
+-    }
+-  }
+-  for (unsigned J = 0; J < AfterBlocks.size(); ++J) {
+-    if (AfterToBefore[J] < 0)
+-      Pairs.push_back({nullptr, AfterBlocks[J], AfterIDs.get(AfterBlocks[J])});
+-  }
+-
+-  std::unordered_map<const Value *, std::string> ValueNames;
+-  std::string Body;
+-  // Matched blocks are processed first. Unmatched blocks are represented as
+-  // full additions/deletions; they are not silently omitted.
+-  std::vector<BlockPairing> Matched;
+-  std::vector<BlockPairing> Unmatched;
+-  for (const BlockPairing &P : Pairs) {
+-    if (P.Before && P.After)
+-      Matched.push_back(P);
+-    else
+-      Unmatched.push_back(P);
+-  }
+-  Body += diffMatchedBlocks(Before, After, BeforeIDs, AfterIDs, Matched,
+-                            ValueNames, Stats, Options);
+-
+-  for (const BlockPairing &P : Unmatched) {
+-    std::string Lines;
+-    if (P.Before) {
+-      for (Instruction *I : semanticInstructions(*P.Before)) {
+-        Lines += "- " + renderInstructionPlain(*I, BeforeIDs) + "\n";
+-        ++Stats.instructionsDeleted;
+-      }
+-    } else if (P.After) {
+-      std::unordered_set<const Instruction *> NoInline;
+-      std::unordered_set<const Instruction *> Used;
+-      for (Instruction *I : semanticInstructions(*P.After)) {
+-        Lines += "+ " + renderInstruction(*I, AfterIDs, ValueNames, NoInline,
+-                                            Used, Options.maxInlineDepth) + "\n";
+-        ++Stats.instructionsAdded;
+-      }
+-    }
+-    if (!Lines.empty()) {
+-      Body += "@@ bb" + std::to_string(P.PatchID) + "\n";
+-      Body += Lines + "\n";
+-    }
+-  }
+-
+-  if (functionSignature(Before) != functionSignature(After)) {
+-    Body = "- signature " + functionSignature(Before) + "\n+ signature " +
+-           functionSignature(After) + "\n" + Body;
+-  }
+-  if (Body.empty())
+-    return {};
+-  return functionHeader(Before) + "\n" + Body;
+-}
+-
+-std::string fullFunctionDiff(Function &F, char Prefix, DiffStats &Stats) {
+-  ++Stats.functionsCompared;
+-  BlockIds IDs;
+-  unsigned N = 0;
+-  for (BasicBlock &BB : F)
+-    IDs.IDs[&BB] = N++;
+-  std::string Out = functionHeader(F) + "\n";
+-  Out += Prefix;
+-  Out += " define ";
+-  Out += functionSignature(F);
+-  Out += "\n";
+-  Out += renderFullFunction(F, IDs, Prefix);
+-  if (Prefix == '+') {
+-    for (BasicBlock &BB : F)
+-      Stats.instructionsAdded += static_cast<unsigned>(semanticInstructions(BB).size());
+-    ++Stats.functionsAdded;
+-  } else {
+-    for (BasicBlock &BB : F)
+-      Stats.instructionsDeleted += static_cast<unsigned>(semanticInstructions(BB).size());
+-    ++Stats.functionsDeleted;
+-  }
+-  return Out;
+-}
+-
+-std::map<std::string, Function *> functionMap(Module &M) {
+-  std::map<std::string, Function *> Result;
+-  for (Function &F : M)
+-    Result.emplace(F.getName().str(), &F);
+-  return Result;
+-}
+-
+-std::string moduleLevelDiff(Module &Before, Module &After) {
+-  std::map<std::string, std::string> A;
+-  std::map<std::string, std::string> B;
+-  for (llvm::GlobalVariable &G : Before.globals()) {
+-    std::string S;
+-    llvm::raw_string_ostream OS(S);
+-    G.print(OS);
+-    OS.flush();
+-    A["global:" + G.getName().str()] = S;
+-  }
+-  for (llvm::GlobalVariable &G : After.globals()) {
+-    std::string S;
+-    llvm::raw_string_ostream OS(S);
+-    G.print(OS);
+-    OS.flush();
+-    B["global:" + G.getName().str()] = S;
+-  }
+-  for (llvm::StructType *ST : Before.getIdentifiedStructTypes()) {
+-    if (!ST->hasName())
+-      continue;
+-    std::string S;
+-    llvm::raw_string_ostream OS(S);
+-    ST->print(OS);
+-    OS.flush();
+-    A["type:" + ST->getName().str()] = S;
+-  }
+-  for (llvm::StructType *ST : After.getIdentifiedStructTypes()) {
+-    if (!ST->hasName())
+-      continue;
+-    std::string S;
+-    llvm::raw_string_ostream OS(S);
+-    ST->print(OS);
+-    OS.flush();
+-    B["type:" + ST->getName().str()] = S;
+-  }
+-
+-  std::set<std::string> Keys;
+-  for (const auto &KV : A)
+-    Keys.insert(KV.first);
+-  for (const auto &KV : B)
+-    Keys.insert(KV.first);
+-
+-  std::string Out;
+-  for (const std::string &K : Keys) {
+-    auto IA = A.find(K);
+-    auto IB = B.find(K);
+-    if (IA != A.end() && IB != B.end() && IA->second == IB->second)
+-      continue;
+-    if (Out.empty())
+-      Out += "MODULE\n";
+-    if (IA != A.end())
+-      Out += "- " + IA->second + "\n";
+-    if (IB != B.end())
+-      Out += "+ " + IB->second + "\n";
+-  }
+-  return Out;
+-}
+-
+-} // namespace
+-
+-std::string generatePatchIR(Module &Before, Module &After,
+-                            const DiffOptions &Options, DiffStats &Stats) {
+-  Stats = DiffStats{};
+-  std::string Output = moduleLevelDiff(Before, After);
+-  auto A = functionMap(Before);
+-  auto B = functionMap(After);
+-  std::set<std::string> Names;
+-  for (const auto &KV : A)
+-    Names.insert(KV.first);
+-  for (const auto &KV : B)
+-    Names.insert(KV.first);
+-
+-  std::set<std::string> Selected;
+-  if (Options.functions.empty()) {
+-    Selected = Names;
+-  } else {
+-    Selected.insert(Options.functions.begin(), Options.functions.end());
+-  }
+-
+-  for (const std::string &Name : Selected) {
+-    auto IA = A.find(Name);
+-    auto IB = B.find(Name);
+-    if (IA == A.end() && IB == B.end())
+-      continue;
+-    if (IA == A.end()) {
+-      if (!IB->second->isDeclaration()) {
+-        Output += fullFunctionDiff(*IB->second, '+', Stats) + "\n";
+-      } else {
+-        Output += "FUNC @" + Name + "\n+ declare " +
+-                  functionSignature(*IB->second) + "\n\n";
+-        ++Stats.functionsAdded;
+-      }
+-      continue;
+-    }
+-    if (IB == B.end()) {
+-      if (!IA->second->isDeclaration()) {
+-        Output += fullFunctionDiff(*IA->second, '-', Stats) + "\n";
+-      } else {
+-        Output += "FUNC @" + Name + "\n- declare " +
+-                  functionSignature(*IA->second) + "\n\n";
+-        ++Stats.functionsDeleted;
+-      }
+-      continue;
+-    }
+-
+-    Function &FA = *IA->second;
+-    Function &FB = *IB->second;
+-    if (FA.isDeclaration() && FB.isDeclaration()) {
+-      if (functionSignature(FA) != functionSignature(FB)) {
+-        Output += "FUNC @" + Name + "\n";
+-        Output += "- declare " + functionSignature(FA) + "\n";
+-        Output += "+ declare " + functionSignature(FB) + "\n\n";
+-      }
+-      continue;
+-    }
+-    if (FA.isDeclaration() && !FB.isDeclaration()) {
+-      Output += "FUNC @" + Name + "\n- declare " + functionSignature(FA) +
+-                "\n+ define " + functionSignature(FB) + "\n";
+-      Output += renderFullFunction(FB, BlockIds{}, '+') + "\n";
+-      ++Stats.functionsAdded;
+-      continue;
+-    }
+-    if (!FA.isDeclaration() && FB.isDeclaration()) {
+-      Output += "FUNC @" + Name + "\n- define " + functionSignature(FA) +
+-                "\n+ declare " + functionSignature(FB) + "\n";
+-      Output += renderFullFunction(FA, BlockIds{}, '-') + "\n";
+-      ++Stats.functionsDeleted;
+-      continue;
+-    }
+-    Output += diffFunction(FA, FB, Stats, Options);
+-  }
+-  return Output;
+-}
+-
++  return R;
++}
++std::string diagnosticsToJSON(const DiffStats &S) {
++  std::string R = "{\"version\":2,\"pairs\":[";
++  bool First = true;
++  for (auto &D : S.diagnostics) {
++    if (!First)
++      R += ",";
++    First = false;
++    R += "{\"function\":\"" + jsonEscape(D.function) + "\",\"kind\":\"" +
++         D.kind + "\",\"before\":\"" + jsonEscape(D.before) +
++         "\",\"after\":\"" + jsonEscape(D.after) + "\",\"before_block\":\"" +
++         D.beforeBlock + "\",\"after_block\":\"" + D.afterBlock +
++         "\",\"reason\":\"" + D.reason + "\",\"before_ir\":\"" +
++         jsonEscape(D.beforeIR) + "\",\"after_ir\":\"" + jsonEscape(D.afterIR) +
++         "\",\"confidence\":\"" +
++         (D.score >= 95 ? "high"
++          : D.score > 0 ? "medium"
++                        : "unrated") +
++         "\",\"score\":" + std::to_string(D.score) +
++         ",\"type_compatible\":" + (D.typeCompatible ? "true" : "false") +
++         ",\"operand_agreements\":" + std::to_string(D.operandAgreements) +
++         ",\"operand_conflicts\":" + std::to_string(D.operandConflicts) +
++         ",\"operand_unknown\":" + std::to_string(D.operandUnknown) + "}";
++  }
++  return R + "]}\n";
++}
+ std::string statsToString(const DiffStats &S) {
+-  std::ostringstream OS;
+-  OS << "functions_compared=" << S.functionsCompared
+-     << " functions_added=" << S.functionsAdded
+-     << " functions_deleted=" << S.functionsDeleted
+-     << " blocks_matched=" << S.blocksMatched
+-     << " instructions_matched=" << S.instructionsMatched
+-     << " instructions_added=" << S.instructionsAdded
+-     << " instructions_deleted=" << S.instructionsDeleted
+-     << " instructions_modified=" << S.instructionsModified
+-     << " expressions_inlined=" << S.expressionsInlined;
+-  return OS.str();
+-}
+-
++  std::ostringstream O;
++  O << "functions_compared=" << S.functionsCompared
++    << " functions_added=" << S.functionsAdded
++    << " functions_deleted=" << S.functionsDeleted
++    << " blocks_matched=" << S.blocksMatched
++    << " instructions_matched=" << S.instructionsMatched
++    << " instructions_added=" << S.instructionsAdded
++    << " instructions_deleted=" << S.instructionsDeleted
++    << " instructions_modified=" << S.instructionsModified
++    << " expressions_inlined=" << S.expressionsInlined;
++  return O.str();
++}
+ std::string jsonEscape(const std::string &Input) {
+   std::string Out;
+   Out.reserve(Input.size() + 16);
+   for (unsigned char C : Input) {
+     switch (C) {
+-    case '"': Out += "\\\""; break;
+-    case '\\': Out += "\\\\"; break;
+-    case '\n': Out += "\\n"; break;
+-    case '\r': Out += "\\r"; break;
+-    case '\t': Out += "\\t"; break;
++    case '"':
++      Out += "\\\"";
++      break;
++    case '\\':
++      Out += "\\\\";
++      break;
++    case '\n':
++      Out += "\\n";
++      break;
++    case '\r':
++      Out += "\\r";
++      break;
++    case '\t':
++      Out += "\\t";
++      break;
+     default:
+       if (C < 0x20) {
+         const char Hex[] = "0123456789abcdef";
+--- a/tools/patchir-m.cpp
++++ b/tools/patchir-m.cpp
+@@ -4,6 +4,7 @@
+ #include "llvm/IR/LLVMContext.h"
+ #include "llvm/IR/Module.h"
+ #include "llvm/IR/PassManager.h"
++#include "llvm/IR/Verifier.h"
+ #include "llvm/IRReader/IRReader.h"
+ #include "llvm/Passes/PassBuilder.h"
+ #include "llvm/Support/CommandLine.h"
+@@ -13,8 +14,8 @@
+ 
+ #include <cstdlib>
+ #include <fstream>
++#include <iostream>
+ #include <memory>
+-#include <iostream>
+ #include <string>
+ #include <vector>
+ 
+@@ -22,7 +23,7 @@
+ 
+ void printUsage(const char *Argv0) {
+   llvm::outs()
+-      << "PatchIR-M v1.0.0\n\n"
++      << "PatchIR-M v2.0.0\n\n"
+       << "Usage:\n  " << Argv0
+       << " diff --before before.ll --after after.ll [options]\n\n"
+       << "Options:\n"
+@@ -32,8 +33,12 @@
+       << "  --function NAME        Restrict output to a function (repeatable)\n"
+       << "  --context N            Context lines (reserved; default 0)\n"
+       << "  --format text|json     Output format (default text)\n"
+-      << "  --no-inline            Disable safe single-use expression inlining\n"
+-      << "  --max-inline-depth N   Maximum inline expression depth (default 2)\n"
++      << "  --diagnostics PATH     Write identity pairing evidence as JSON\n"
++      << "  --inline               Opt in to expression compaction\n"
++      << "  --no-inline            Disable safe single-use expression "
++         "inlining\n"
++      << "  --max-inline-depth N   Maximum inline expression depth (default "
++         "2)\n"
+       << "  --statistics           Print matching/edit statistics to stderr\n"
+       << "  --help                 Show this help\n";
+ }
+@@ -58,6 +63,7 @@
+   std::string AfterPath;
+   std::string OutputPath;
+   std::string Format = "text";
++  std::string DiagnosticsPath;
+   patchirm::DiffOptions Options;
+   bool Statistics = false;
+ 
+@@ -97,6 +103,11 @@
+       }
+     } else if (Arg == "--format") {
+       Format = NeedValue("--format");
++    } else if (Arg == "--diagnostics") {
++      DiagnosticsPath = NeedValue("--diagnostics");
++      Options.diagnostics = true;
++    } else if (Arg == "--inline") {
++      Options.inlineExpressions = true;
+     } else if (Arg == "--no-inline") {
+       Options.inlineExpressions = false;
+     } else if (Arg == "--statistics") {
+@@ -137,6 +148,9 @@
+     return 1;
+   }
+ 
++  if (llvm::verifyModule(*Before, &llvm::errs()) ||
++      llvm::verifyModule(*After, &llvm::errs()))
++    return 1;
+   patchirm::DiffStats Stats;
+   const std::string Patch =
+       patchirm::generatePatchIR(*Before, *After, Options, Stats);
+@@ -157,6 +171,14 @@
+     OS << Result;
+   }
+ 
++  if (!DiagnosticsPath.empty()) {
++    std::ofstream DS(DiagnosticsPath);
++    if (!DS) {
++      llvm::errs() << "error: cannot open diagnostics output\n";
++      return 1;
++    }
++    DS << patchirm::diagnosticsToJSON(Stats);
++  }
+   if (Statistics)
+     llvm::errs() << patchirm::statsToString(Stats) << "\n";
+   return 0;
+--- a/include/patchirm/PatchIR.h
++++ b/include/patchirm/PatchIR.h
+@@ -14,11 +14,21 @@
+   std::vector<std::string> functions;
+   unsigned context = 0;
+   unsigned maxInlineDepth = 2;
+-  bool inlineExpressions = true;
++  bool inlineExpressions = false;
++  bool diagnostics = false;
+   bool statistics = false;
+ };
+ 
++struct MatchDiagnostic {
++  std::string function, kind, before, after, beforeBlock, afterBlock, reason;
++  std::string beforeIR, afterIR;
++  int score = 0;
++  bool typeCompatible = true;
++  unsigned operandAgreements = 0, operandConflicts = 0, operandUnknown = 0;
++};
++
+ struct DiffStats {
++  std::vector<MatchDiagnostic> diagnostics;
+   unsigned functionsCompared = 0;
+   unsigned functionsAdded = 0;
+   unsigned functionsDeleted = 0;
+@@ -32,6 +42,7 @@
+ 
+ std::string generatePatchIR(llvm::Module &Before, llvm::Module &After,
+                             const DiffOptions &Options, DiffStats &Stats);
++std::string diagnosticsToJSON(const DiffStats &Stats);
+ std::string statsToString(const DiffStats &Stats);
+ std::string jsonEscape(const std::string &Input);
+ 
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,5 +1,5 @@
+ cmake_minimum_required(VERSION 3.20)
+-project(PatchIR_M VERSION 1.0.0 LANGUAGES C CXX)
++project(PatchIR_M VERSION 2.0.0 LANGUAGES C CXX)
+ 
+ set(CMAKE_CXX_STANDARD 17)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+@@ -22,11 +22,16 @@
+ add_definitions(${LLVM_DEFINITIONS})
+ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
+ 
+-llvm_map_components_to_libnames(PATCHIRM_LLVM_LIBS
+-  Core IRReader Support Analysis Passes TransformUtils)
++if(NOT TARGET LLVM)
++  message(FATAL_ERROR "Shared LLVM target required for CLI/plugin compatibility")
++endif()
++set(PATCHIRM_LLVM_LIBS LLVM)
+ 
+ add_library(patchirm_core STATIC
+   src/PatchIR.cpp
++  src/Matching.cpp
++  src/Serialization.cpp
++  src/Representation.cpp
+   src/SnapshotAnalysis.cpp)
+ target_link_libraries(patchirm_core PUBLIC ${PATCHIRM_LLVM_LIBS})
+ target_include_directories(patchirm_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+@@ -45,6 +50,9 @@
+   add_test(NAME patchirm_integration
+     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_tests.py
+             $<TARGET_FILE:patchir-m> ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures)
++  add_test(NAME patchirm_plugin_parity COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_plugin.py $<TARGET_FILE:patchir-m> $<TARGET_FILE:PatchIRPass>)
++  add_test(NAME patchirm_matching_truth COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/evaluate_matching.py $<TARGET_FILE:patchir-m>)
++  add_test(NAME patchirm_v2_correctness COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v2.py $<TARGET_FILE:patchir-m>)
+ endif()
+ 
+ install(TARGETS patchir-m PatchIRPass
+--- a/plugin/PatchIRPassPlugin.cpp
++++ b/plugin/PatchIRPassPlugin.cpp
+@@ -1,12 +1,58 @@
++#include "patchirm/PatchIR.h"
+ #include "patchirm/SnapshotAnalysis.h"
+-
+ #include "llvm/Config/llvm-config.h"
++#include "llvm/IR/Module.h"
++#include "llvm/IRReader/IRReader.h"
+ #include "llvm/Passes/PassBuilder.h"
+ #include "llvm/Passes/PassPlugin.h"
+ #include "llvm/Support/Compiler.h"
+-
++#include "llvm/Support/ErrorHandling.h"
++#include "llvm/Support/FileSystem.h"
++#include "llvm/Support/SourceMgr.h"
++#include <memory>
+ using namespace llvm;
+-
++namespace {
++struct PatchIRDiffPass : PassInfoMixin<PatchIRDiffPass> {
++  std::string BeforePath, OutputPath, Function;
++  explicit PatchIRDiffPass(StringRef Params) {
++    SmallVector<StringRef> Parts;
++    Params.split(Parts, ';');
++    BeforePath = Parts[0].str();
++    for (auto P : ArrayRef<StringRef>(Parts).drop_front()) {
++      if (P.consume_front("output="))
++        OutputPath = P.str();
++      else if (P.consume_front("function="))
++        Function = P.str();
++      else
++        report_fatal_error("unknown patchir-diff parameter");
++    }
++  }
++  PreservedAnalyses run(Module &After, ModuleAnalysisManager &) {
++    LLVMContext Context;
++    SMDiagnostic Error;
++    auto Before = parseIRFile(BeforePath, Error, Context);
++    if (!Before) {
++      Error.print("PatchIRPass", errs());
++      report_fatal_error("cannot parse before module");
++    }
++    patchirm::DiffOptions Options;
++    if (!Function.empty())
++      Options.functions.push_back(Function);
++    patchirm::DiffStats Stats;
++    auto Text = patchirm::generatePatchIR(*Before, After, Options, Stats);
++    if (OutputPath.empty())
++      errs() << Text;
++    else {
++      std::error_code EC;
++      raw_fd_ostream OS(OutputPath, EC, sys::fs::OF_Text);
++      if (EC)
++        report_fatal_error("cannot write PatchIR output");
++      OS << Text;
++    }
++    return PreservedAnalyses::all();
++  }
++};
++} // namespace
+ extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
+   return {LLVM_PLUGIN_API_VERSION, "PatchIRPass", LLVM_VERSION_STRING,
+           [](PassBuilder &PB) {
+@@ -21,6 +67,11 @@
+                     MPM.addPass(patchirm::SnapshotPrinterPass());
+                     return true;
+                   }
++                  if (Name.consume_front("patchir-diff<") &&
++                      Name.consume_back(">")) {
++                    MPM.addPass(PatchIRDiffPass(Name));
++                    return true;
++                  }
+                   return false;
+                 });
+           }};
+--- a/README.md
++++ b/README.md
+@@ -1,4 +1,4 @@
+-# PatchIR-M v1.0.0
++# PatchIR-M v2.0.0
+ 
+ PatchIR-M is a standalone LLVM 18 based, dual-Module diff prototype. It parses a complete `before.ll` and `after.ll`, analyzes both independently, matches functions/basic blocks/instructions, and emits a compact LLVM-like diff using only `FUNC`, `@@ bbN`, `+`, and `-` for function-body edits.
+ 
+@@ -8,11 +8,11 @@
+ 
+ - Two complete LLVM IR Modules are the input.
+ - LLVM 18 New Pass Manager is used for per-Module snapshot analysis.
+-- Dual-Module matching is performed by the driver, not by pretending a ModulePass receives two Modules.
++- The CLI accepts two modules. The plugin accepts After as its current module and independently parses an explicit Before path; both invoke the same core.
+ - Basic-block identifiers are assigned as `bb0`, `bb1`, ... from the before-side order; matched after blocks inherit those identifiers. New after blocks receive new identifiers.
+-- Matching uses structural evidence (terminator, opcode multiset, block size, PHI count, predecessor/successor degree); original block names are only a weak tie-break hint.
+-- Instructions are aligned within matched blocks. Same-opcode instructions can be treated as modifications; opcode changes become delete/add.
+-- A safe, single-use pure expression may be inlined into its user when it is shorter than the standalone producer. Loads, stores, calls, atomics, PHIs, and terminators are never inlined.
++- Matching uses entry/content anchors, CFG neighbors, loop/dominator evidence and maximum-weight block assignment; ambiguous ties can remain unmatched.
++- Instructions are matched across the function using types, mapped operands and def-use neighborhoods; a conservative final local alignment handles changes. Opcode changes become delete/add.
++- Expression inlining is disabled by default; `--inline` enables a separate optional representation step for added, single-use pure expressions. Loads, stores, calls, atomics, PHIs, and terminators are never inlined.
+ - Debug location attachments are omitted from emitted instruction text; other metadata is retained.
+ - No legacy PatchIR code, schemas, event models, or Ground Truth are required.
+ 
+@@ -22,7 +22,7 @@
+ - `llvm-config-18`, `clang++`/`g++`, CMake >= 3.20, Ninja
+ - C++17
+ 
+-This source package was generated in an environment without LLVM 18 development headers/libraries. Therefore, compilation and LLVM integration tests have **not** been executed here. Build and test it in the target LLVM 18 environment before using it for research or training.
++Built and tested with LLVM 18.1.3. See [REPORT.md](REPORT.md) for current correctness results and remaining limitations; successful generation is not proof of semantic matching accuracy.
+ 
+ ## Build
+ 
+@@ -52,10 +52,10 @@
+ build/patchir-m diff --before before.ll --after after.ll --function parse_string
+ ```
+ 
+-Disable expression inlining:
++Opt in to expression inlining (use `--no-inline` to explicitly keep the default):
+ 
+ ```bash
+-build/patchir-m diff --before before.ll --after after.ll --no-inline
++build/patchir-m diff --before before.ll --after after.ll --inline
+ ```
+ 
+ JSON wrapper:
+@@ -118,3 +118,7 @@
+ ```
+ 
+ The integration tests cover unchanged functions, operand modification, branch target changes, and deterministic output. Extend the fixtures before claiming support for PHI, loops, split/merge, memory, and complex control-flow cases.
++
++## v2 verification and diagnostics
++
++See [v2 design](docs/V2_DESIGN.md) and [reproduction commands](docs/V2_RUN.md). `--diagnostics pairs.json` writes pairing evidence separately from PatchIR. `python3 scripts/evaluate_v2.py` reproduces the frozen first 20 real cases; their source/PatchIR comparison is in [artifacts/v2-real/examples.md](artifacts/v2-real/examples.md).
+--- a/tests/run_regression.py
++++ b/tests/run_regression.py
+@@ -11,6 +11,7 @@
+  return '\n'.join(re.sub(r'^([+-])\s*',r'\1 ',x) for x in s.splitlines()).rstrip('\n')
+ def call(cmd,timeout=120):return subprocess.run(cmd,text=True,capture_output=True,timeout=timeout)
+ rows=[];stats=[];issues=[]
++truth=json.loads((P/"tests/matching_truth.json").read_text())
+ for p in sorted((P/'tests/regression').iterdir()):
+  if not p.is_dir():continue
+  errors=[]
+@@ -20,7 +21,7 @@
+  out='';st={};status='INVALID_INPUT' if errors else 'FAIL'
+  if not errors:
+   try:
+-   r=call([args.bin,'diff','--before',str(p/'before.ll'),'--after',str(p/'after.ll'),'--no-inline','--statistics'],args.timeout)
++   r=call([args.bin,'diff','--before',str(p/'before.ll'),'--after',str(p/'after.ll'),'--no-inline','--statistics','--diagnostics',str(p/'pairs.json')],args.timeout)
+    out=r.stdout;st=dict((k,int(v)) for k,v in re.findall(r'(\w+)=(\d+)',r.stderr))
+    if r.returncode:errors.append(r.stderr)
+    elif norm(out)==norm((p/'expected.patchir').read_text()):status='PASS'
+@@ -28,7 +29,11 @@
+  (p/'actual.patchir').write_text(out)
+  adds=sum(x.startswith('+') for x in out.splitlines());deletes=sum(x.startswith('-') for x in out.splitlines())
+  rows.append(dict(scenario=p.name,status=status,diagnostic=' | '.join(errors)))
+- stats.append(dict(scenario=p.name,total_lines=len(out.splitlines()),added_lines=adds,deleted_lines=deletes,modified_lines=st.get('instructions_modified','NA'),unchanged_instructions=st.get('instructions_matched',0)-st.get('instructions_modified',0),matched_instructions=st.get('instructions_matched','NA'),wrong_matches='NA',missed_matches='NA',tokens=len(re.findall(r'[%@]?[\w.]+|[^\s\w]',out)),false_diff_lines=adds+deletes if not (p/'expected.patchir').read_text() else 'NA'))
++ wrong=missed='NA'
++ if p.name in truth and (p/'pairs.json').exists():
++  actual={(x['before'],x['after']) for x in json.loads((p/'pairs.json').read_text())['pairs'] if x['kind']=='instruction'}
++  expected=set(map(tuple,truth[p.name]));wrong=len(actual-expected);missed=len(expected-actual)
++ stats.append(dict(scenario=p.name,total_lines=len(out.splitlines()),added_lines=adds,deleted_lines=deletes,modified_lines=st.get('instructions_modified','NA'),unchanged_instructions=st.get('instructions_matched',0)-st.get('instructions_modified',0),matched_instructions=st.get('instructions_matched','NA'),wrong_matches=wrong,missed_matches=missed,tokenizer='lexical-regex-v1',tokens=len(re.findall(r'[%@]?[\w.]+|[^\s\w]',out)),false_diff_lines=adds+deletes if not (p/'expected.patchir').read_text() else 'NA'))
+  if status!='PASS':issues.append(dict(scenario=p.name,kind=status,detail='Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. '+ ' | '.join(errors)))
+ write('test_summary.csv',rows);write('diff_statistics.csv',stats)
+ if not issues:issues=[dict(scenario='none',kind='none',detail='')]
+@@ -45,7 +50,7 @@
+   v=call([args.opt,'-passes=verify','-disable-output',str(p/(side+'.ll'))]);assert v.returncode==0,v.stderr
+  start=time.perf_counter();status='PASS';out='';err='';rss='NA';matched='NA'
+  try:
+-  r=call(['/usr/bin/time','-f','PEAK_RSS_KB=%M',args.bin,'diff','--before',str(p/'before.ll'),'--after',str(p/'after.ll'),'--no-inline','--statistics'],args.timeout)
++  r=call(['/usr/bin/time','-f','PEAK_RSS_KB=%M',args.bin,'diff','--before',str(p/'before.ll'),'--after',str(p/'after.ll'),'--no-inline','--statistics','--diagnostics',str(p/'pairs.json')],args.timeout)
+   out=r.stdout;err=r.stderr;status='PASS' if r.returncode==0 and not out else 'FAIL'
+   m=re.search(r'PEAK_RSS_KB=(\d+)',err);rss=m.group(1) if m else 'NA'
+   m=re.search(r'instructions_matched=(\d+)',err);matched=m.group(1) if m else 'NA'
+--- a/scripts/show_jsonl_examples.py
++++ b/scripts/show_jsonl_examples.py
+@@ -28,7 +28,7 @@
+     parser.add_argument('--count', type=int, default=20)
+     parser.add_argument('--timeout', type=float, default=120)
+     parser.add_argument('--output', default=str(ROOT / 'artifacts/examples_first20.md'))
+-    parser.add_argument('--scope', choices=['module', 'function'], default='module')
++    parser.add_argument('--scope', choices=['module', 'function'], default='function')
+     parser.add_argument('--no-inline', action='store_true')
+     args = parser.parse_args()
+     if args.count <= 0 or args.timeout <= 0:
+@@ -110,7 +110,7 @@
+     header = f'# 前 {len(summary)} 个实例：源代码与 PatchIR 差分\n\n输入：{inp}\n\n'
+     header += f'范围：{args.scope}；表达式内联：{not args.no_inline}。成功 {len(summary)-failures}，失败 {failures}。\n\n'
+     header += ('源代码 diff 使用数据集 source_diff；PatchIR 由当前二进制重新生成，输入为完整原始 Module，'
+-               '经 LLVM Verifier 验证。module 范围可能包含当前函数以外的变更；function 范围仍包含全局变量差分。'
++               '经 LLVM Verifier 验证。module 范围可能包含当前函数以外的变更；function 范围包含相关全局变量引用闭包、类型及被调用函数的声明变化。'
+                '相同 Module 对可能对应多条函数实例，因此出现重复结果是正常现象。空 Diff 不代表源码没有变化。\n\n')
+     output.write_text(header + '\n'.join(sections))
+     (data_dir / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2) + '\n')
+--- /dev/null
++++ b/src/Matching.h
+@@ -0,0 +1,21 @@
++#pragma once
++#include "llvm/IR/Function.h"
++#include <map>
++#include <string>
++#include <vector>
++namespace patchirm {
++struct PairEvidence {
++  std::string reason;
++  int score = 0;
++};
++struct FunctionMatch {
++  std::map<const llvm::Value *, llvm::Value *> values; // After -> Before
++  std::map<const llvm::Value *, PairEvidence> evidence;
++  std::map<const llvm::BasicBlock *, llvm::BasicBlock *> blocks;
++  std::vector<std::pair<const llvm::BasicBlock *, const llvm::BasicBlock *>>
++      regions;
++};
++FunctionMatch matchFunction(llvm::Function &Before, llvm::Function &After);
++std::string typeKey(const llvm::Type *T);
++std::string operandText(const llvm::Value *V);
++} // namespace patchirm
+--- /dev/null
++++ b/src/Matching.cpp
+@@ -0,0 +1,707 @@
++#include "Matching.h"
++#include "llvm/Analysis/LoopInfo.h"
++#include "llvm/IR/CFG.h"
++#include "llvm/IR/Constants.h"
++#include "llvm/IR/Dominators.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/IntrinsicInst.h"
++#include "llvm/Support/raw_ostream.h"
++#include <algorithm>
++#include <limits>
++#include <set>
++#include <unordered_map>
++namespace patchirm {
++using namespace llvm;
++std::string typeKey(const Type *T) {
++  std::string S;
++  raw_string_ostream OS(S);
++  T->print(OS);
++  return OS.str();
++}
++std::string operandText(const Value *V) {
++  std::string S;
++  raw_string_ostream OS(S);
++  V->printAsOperand(OS, false);
++  return OS.str();
++}
++namespace {
++std::vector<Instruction *> instructions(Function &F) {
++  std::vector<Instruction *> R;
++  for (auto &B : F)
++    for (auto &I : B)
++      if (!isa<DbgInfoIntrinsic>(I))
++        R.push_back(&I);
++  return R;
++}
++std::string shape(const Instruction &I) {
++  std::string S = std::string(I.getOpcodeName()) + ":" + typeKey(I.getType());
++  if (auto *C = dyn_cast<CmpInst>(&I))
++    S += ":" + std::to_string(C->getPredicate());
++  if (auto *G = dyn_cast<GetElementPtrInst>(&I))
++    S += ":" + typeKey(G->getSourceElementType());
++  if (auto *A = dyn_cast<AllocaInst>(&I))
++    S += ":" + typeKey(A->getAllocatedType());
++  std::vector<std::string> Parts;
++  for (auto &O : I.operands()) {
++    std::string P = "|" + typeKey(O->getType());
++    if (isa<Constant>(O))
++      P += "=" + operandText(O);
++    Parts.push_back(P);
++  }
++  if (isa<PHINode>(I))
++    std::sort(Parts.begin(), Parts.end());
++  for (auto &P : Parts)
++    S += P;
++  return S;
++}
++bool compatible(const Instruction &A, const Instruction &B) {
++  if (A.getOpcode() != B.getOpcode() ||
++      typeKey(A.getType()) != typeKey(B.getType()))
++    return false;
++  if (isa<PHINode>(A))
++    return true;
++  if (A.getNumOperands() != B.getNumOperands())
++    return false;
++  for (unsigned i = 0; i < A.getNumOperands(); ++i)
++    if (typeKey(A.getOperand(i)->getType()) !=
++        typeKey(B.getOperand(i)->getType()))
++      return false;
++  if (auto *CA = dyn_cast<CallBase>(&A)) {
++    auto *CB = cast<CallBase>(&B);
++    if (CA->getCalledFunction() && CB->getCalledFunction() &&
++        CA->getCalledFunction()->getName() !=
++            CB->getCalledFunction()->getName())
++      return false;
++  }
++  return true;
++}
++std::string argUses(const Argument &A) {
++  std::vector<std::string> U;
++  for (auto *V : A.users())
++    if (auto *I = dyn_cast<Instruction>(V))
++      for (unsigned i = 0; i < I->getNumOperands(); ++i)
++        if (I->getOperand(i) == &A)
++          U.push_back(std::string(I->getOpcodeName()) + ":" +
++                      std::to_string(i));
++  std::sort(U.begin(), U.end());
++  std::string S;
++  for (auto &X : U)
++    S += X + ";";
++  return S;
++}
++std::string argumentProfile(const Argument &A) {
++  std::set<const Value *> Seen;
++  std::vector<const Value *> Front{&A};
++  std::vector<std::string> Features;
++  for (unsigned Depth = 0; Depth < 4; ++Depth) {
++    std::vector<const Value *> Next;
++    for (auto *V : Front)
++      if (Seen.insert(V).second)
++        for (auto *U : V->users())
++          if (auto *I = dyn_cast<Instruction>(U)) {
++            Features.push_back(std::to_string(Depth) + ":" + shape(*I));
++            Next.push_back(I);
++            if (auto *S = dyn_cast<StoreInst>(I))
++              if (S->getValueOperand() == V &&
++                  isa<AllocaInst>(S->getPointerOperand()))
++                Next.push_back(S->getPointerOperand());
++          }
++    Front = std::move(Next);
++  }
++  std::sort(Features.begin(), Features.end());
++  std::string R;
++  for (auto &F : Features)
++    R += F + ";";
++  return R;
++}
++// Maximum-weight assignment, padded with zero-valued unmatched choices.
++std::vector<int> assignment(const std::vector<std::vector<int>> &W) {
++  int N = W.size();
++  if (!N)
++    return {};
++  int M = W[0].size(), K = N + M;
++  std::vector<long long> U(K + 1), V(K + 1);
++  std::vector<int> P(K + 1), Way(K + 1);
++  for (int i = 1; i <= K; ++i) {
++    P[0] = i;
++    int j0 = 0;
++    std::vector<long long> Min(K + 1, 1LL << 50);
++    std::vector<bool> Used(K + 1);
++    do {
++      Used[j0] = true;
++      int i0 = P[j0], j1 = 0;
++      long long Delta = 1LL << 50;
++      for (int j = 1; j <= K; ++j)
++        if (!Used[j]) {
++          long long Cost =
++              -((i0 <= N && j <= M) ? W[i0 - 1][j - 1] : 0) - U[i0] - V[j];
++          if (Cost < Min[j]) {
++            Min[j] = Cost;
++            Way[j] = j0;
++          }
++          if (Min[j] < Delta) {
++            Delta = Min[j];
++            j1 = j;
++          }
++        }
++      for (int j = 0; j <= K; ++j)
++        if (Used[j]) {
++          U[P[j]] += Delta;
++          V[j] -= Delta;
++        } else
++          Min[j] -= Delta;
++      j0 = j1;
++    } while (P[j0]);
++    do {
++      int j1 = Way[j0];
++      P[j0] = P[j1];
++      j0 = j1;
++    } while (j0);
++  }
++  std::vector<int> R(N, -1);
++  for (int j = 1; j <= M; ++j)
++    if (P[j] && P[j] <= N)
++      R[P[j] - 1] = j - 1;
++  return R;
++}
++} // namespace
++FunctionMatch matchFunction(Function &A, Function &B) {
++  FunctionMatch R;
++  std::set<const Value *> Used;
++  auto bind = [&](Value *X, Value *Y, std::string Why, int Score) {
++    if (R.values.count(Y) || Used.count(X))
++      return false;
++    R.values[Y] = X;
++    R.evidence[Y] = {Why, Score};
++    Used.insert(X);
++    return true;
++  };
++  // Names are useful only with compatible types; positional identities require
++  // unchanged signature.
++  for (auto &Y : B.args())
++    if (Y.hasName())
++      for (auto &X : A.args())
++        if (X.getName() == Y.getName() &&
++            typeKey(X.getType()) == typeKey(Y.getType()))
++          bind(&X, &Y, "argument-name-type", 100);
++  for (auto &Y : B.args())
++    if (!R.values.count(&Y)) {
++      std::vector<Argument *> C;
++      for (auto &X : A.args())
++        if (!Used.count(&X) && typeKey(X.getType()) == typeKey(Y.getType()) &&
++            argUses(X) == argUses(Y))
++          C.push_back(&X);
++      unsigned Reverse = 0;
++      if (C.size() == 1)
++        for (auto &Z : B.args())
++          if (!R.values.count(&Z) &&
++              typeKey(Z.getType()) == typeKey(Y.getType()) &&
++              argUses(Z) == argUses(Y))
++            ++Reverse;
++      if (C.size() == 1 && Reverse == 1)
++        bind(C[0], &Y, "argument-use-type", 95);
++    }
++  if (typeKey(A.getFunctionType()) == typeKey(B.getFunctionType())) {
++    auto X = A.arg_begin();
++    for (auto &Y : B.args()) {
++      if (!Used.count(&*X) && !R.values.count(&Y))
++        bind(&*X, &Y, "argument-position-type", 80);
++      ++X;
++    }
++  }
++  // Through stack spills, a parameter's role is described by its consumers
++  // rather than its position.
++  for (auto &Y : B.args())
++    if (!R.values.count(&Y)) {
++      auto P = argumentProfile(Y);
++      std::vector<Argument *> C;
++      for (auto &X : A.args())
++        if (!Used.count(&X) && typeKey(X.getType()) == typeKey(Y.getType()) &&
++            argumentProfile(X) == P)
++          C.push_back(&X);
++      unsigned Reverse = 0;
++      if (C.size() == 1)
++        for (auto &Z : B.args())
++          if (!R.values.count(&Z) &&
++              typeKey(Z.getType()) == typeKey(Y.getType()) &&
++              argumentProfile(Z) == P)
++            ++Reverse;
++      if (C.size() == 1 && Reverse == 1)
++        bind(C[0], &Y, "argument-def-use-neighborhood", 95);
++    }
++  auto AI = instructions(A), BI = instructions(B);
++  // Memory-slot anchors: corresponding parameters spilled into distinct allocas
++  // retain storage identities.
++  for (auto *Y : BI)
++    if (auto *YS = dyn_cast<StoreInst>(Y))
++      if (auto *YA = dyn_cast<AllocaInst>(YS->getPointerOperand())) {
++        auto T = R.values.find(YS->getValueOperand());
++        if (T == R.values.end() || !isa<Argument>(T->second))
++          continue;
++        std::vector<AllocaInst *> C;
++        for (auto *X : AI)
++          if (auto *XS = dyn_cast<StoreInst>(X))
++            if (XS->getValueOperand() == T->second)
++              if (auto *XA = dyn_cast<AllocaInst>(XS->getPointerOperand()))
++                if (compatible(*XA, *YA))
++                  C.push_back(XA);
++        if (C.size() == 1)
++          bind(C[0], YA, "parameter-spill-slot", 100);
++      }
++  std::map<const Value *, unsigned> Id;
++  unsigned Next = 0;
++  for (auto &X : A.args())
++    Id[&X] = Next++;
++  for (auto *I : AI)
++    Id[I] = Next++;
++  auto key = [&](Instruction *I, bool After, bool Exact) -> std::string {
++    std::string S = shape(*I);
++    std::vector<std::string> Ops;
++    auto value = [&](Value *V) {
++      if (isa<BasicBlock>(V)) {
++        auto *BB = cast<BasicBlock>(V);
++        if (After) {
++          auto T = R.blocks.find(BB);
++          if (T == R.blocks.end())
++            return std::string("block?");
++          BB = T->second;
++        }
++        return std::string("block:") + operandText(BB);
++      }
++      if (isa<Constant>(V))
++        return std::string("constant:") + operandText(V);
++      if (After) {
++        auto T = R.values.find(V);
++        if (T == R.values.end())
++          return Exact ? std::string("?") : typeKey(V->getType());
++        V = T->second;
++      }
++      return std::string("value:") +
++             (Id.count(V) ? std::to_string(Id.at(V)) : operandText(V));
++    };
++    if (auto *P = dyn_cast<PHINode>(I)) {
++      for (unsigned n = 0; n < P->getNumIncomingValues(); ++n)
++        Ops.push_back(value(P->getIncomingValue(n)) + "@" +
++                      value(P->getIncomingBlock(n)));
++      std::sort(Ops.begin(), Ops.end());
++    } else
++      for (auto &O : I->operands())
++        Ops.push_back(value(O));
++    for (auto &O : Ops)
++      S += "/" + O;
++    return S;
++  };
++  auto exactRound = [&]() {
++    bool Changed = false;
++    std::map<std::string, std::vector<Instruction *>> X, Y;
++    for (auto *I : AI)
++      if (!Used.count(I))
++        X[key(I, false, true)].push_back(I);
++    for (auto *I : BI)
++      if (!R.values.count(I))
++        Y[key(I, true, true)].push_back(I);
++    for (auto &KV : Y) {
++      auto It = X.find(KV.first);
++      if (It != X.end() && It->second.size() == 1 && KV.second.size() == 1 &&
++          compatible(*It->second[0], *KV.second[0]))
++        Changed |= bind(It->second[0], KV.second[0], "exact-operands", 100);
++    }
++    return Changed;
++  };
++  // CFG anchors: entry is invariant. Unique content anchors distinguish
++  // same-opcode call blocks.
++  std::vector<BasicBlock *> AB, BB;
++  for (auto &X : A)
++    AB.push_back(&X);
++  for (auto &Y : B)
++    BB.push_back(&Y);
++  R.blocks[&B.getEntryBlock()] = &A.getEntryBlock();
++  std::set<const BasicBlock *> UsedBlocks{&A.getEntryBlock()};
++  auto blockShape = [](BasicBlock *X) {
++    std::string S;
++    for (auto &I : *X)
++      if (!isa<DbgInfoIntrinsic>(I))
++        S += shape(I) + ";";
++    return S;
++  };
++  std::map<std::string, std::vector<BasicBlock *>> BX, BY;
++  for (auto *X : AB)
++    if (!UsedBlocks.count(X))
++      BX[blockShape(X)].push_back(X);
++  for (auto *Y : BB)
++    if (!R.blocks.count(Y))
++      BY[blockShape(Y)].push_back(Y);
++  for (auto &KV : BY) {
++    auto T = BX.find(KV.first);
++    if (T != BX.end() && T->second.size() == 1 && KV.second.size() == 1) {
++      R.blocks[KV.second[0]] = T->second[0];
++      UsedBlocks.insert(T->second[0]);
++    }
++  }
++  // Surviving explicit names are anchors only when the block content has
++  // evidence.
++  for (auto *Y : BB)
++    if (!R.blocks.count(Y) && Y->hasName())
++      for (auto *X : AB)
++        if (!UsedBlocks.count(X) && X->getName() == Y->getName()) {
++          bool Shared = false;
++          for (auto &I : *X)
++            for (auto &J : *Y)
++              if (shape(I) == shape(J))
++                Shared = true;
++          if (Shared) {
++            R.blocks[Y] = X;
++            UsedBlocks.insert(X);
++          }
++          break;
++        }
++  DominatorTree AD(A), BD(B);
++  LoopInfo AL(AD), BL(BD);
++  for (unsigned Round = 0; Round < 3; ++Round) {
++    std::vector<BasicBlock *> X, Y;
++    for (auto *V : AB)
++      if (!UsedBlocks.count(V))
++        X.push_back(V);
++    for (auto *V : BB)
++      if (!R.blocks.count(V))
++        Y.push_back(V);
++    std::vector<std::vector<int>> W(Y.size(), std::vector<int>(X.size()));
++    for (unsigned j = 0; j < Y.size(); ++j)
++      for (unsigned i = 0; i < X.size(); ++i) {
++        int S = 0;
++        std::multiset<std::string> SX, SY;
++        for (auto &I : *X[i])
++          SX.insert(shape(I));
++        for (auto &I : *Y[j])
++          SY.insert(shape(I));
++        unsigned Common = 0;
++        for (auto &K : SX) {
++          auto T = SY.find(K);
++          if (T != SY.end()) {
++            ++Common;
++            SY.erase(T);
++          }
++        }
++        S +=
++            int(40 * Common /
++                std::max<std::size_t>(1, std::max(X[i]->size(), Y[j]->size())));
++        if (X[i]->getTerminator()->getOpcode() ==
++            Y[j]->getTerminator()->getOpcode())
++          S += 5;
++        if (AL.getLoopDepth(X[i]) == BL.getLoopDepth(Y[j]))
++          S += 3;
++        for (auto *P : predecessors(Y[j])) {
++          auto T = R.blocks.find(P);
++          if (T != R.blocks.end())
++            for (auto *Q : predecessors(X[i]))
++              if (Q == T->second)
++                S += 12;
++        }
++        for (auto *P : successors(Y[j])) {
++          auto T = R.blocks.find(P);
++          if (T != R.blocks.end())
++            for (auto *Q : successors(X[i]))
++              if (Q == T->second)
++                S += 12;
++        }
++        if (X[i]->hasName() && X[i]->getName() == Y[j]->getName())
++          S += 12;
++        // Successor position breaks structural symmetry only after stronger
++        // content/name evidence.
++        for (auto &K : R.blocks) {
++          auto *XT = K.second->getTerminator();
++          auto *YT = K.first->getTerminator();
++          if (XT->getNumSuccessors() == YT->getNumSuccessors())
++            for (unsigned n = 0; n < XT->getNumSuccessors(); ++n)
++              if (XT->getSuccessor(n) == X[i] && YT->getSuccessor(n) == Y[j])
++                S += 3;
++        }
++        // Dominator consistency with known anchors is evidence, not a mandatory
++        // condition after CFG edits.
++        for (auto &K : R.blocks)
++          if (AD.dominates(K.second, X[i]) == BD.dominates(K.first, Y[j]))
++            S += 1;
++        W[j][i] = S >= 30 ? S : 0;
++      }
++    auto Chosen = assignment(W);
++    bool Changed = false;
++    for (unsigned j = 0; j < Chosen.size(); ++j)
++      if (Chosen[j] >= 0) {
++        unsigned i = Chosen[j];
++        int S = W[j][i];
++        bool Ambiguous = false;
++        for (unsigned k = 0; k < X.size(); ++k)
++          if (k != i && W[j][k] >= S)
++            Ambiguous = true;
++        for (unsigned k = 0; k < Y.size(); ++k)
++          if (k != j && W[k][i] >= S)
++            Ambiguous = true;
++        if (S > 0 && !Ambiguous) {
++          R.blocks[Y[j]] = X[i];
++          UsedBlocks.insert(X[i]);
++          Changed = true;
++        }
++      }
++    if (!Changed)
++      break;
++  }
++  // Def-use neighborhood refinement resolves cyclic PHIs and repeated opcode
++  // roles without SSA spelling. Colors are internal partition keys; no
++  // probabilistic confidence is claimed.
++  std::map<const Value *, std::string> Colors;
++  auto seed = [&](Value *V, bool After) {
++    if (isa<BasicBlock>(V)) {
++      auto *P = cast<BasicBlock>(V);
++      if (After) {
++        auto T = R.blocks.find(P);
++        if (T == R.blocks.end())
++          return std::string("unmapped-block");
++        P = T->second;
++      }
++      return std::string("block:") +
++             std::to_string(std::distance(A.begin(), P->getIterator()));
++    }
++    if (isa<Constant>(V))
++      return std::string("constant:") + operandText(V);
++    auto T = R.values.find(V);
++    if (After && T != R.values.end())
++      return std::string("anchor:") + std::to_string(Id[T->second]);
++    if (!After && Used.count(V))
++      return std::string("anchor:") + std::to_string(Id[V]);
++    if (auto *I = dyn_cast<Instruction>(V))
++      return shape(*I);
++    return std::string("argument:") + typeKey(V->getType());
++  };
++  for (auto *I : AI)
++    Colors[I] = seed(I, false);
++  for (auto *I : BI)
++    Colors[I] = seed(I, true);
++  for (unsigned Round = 0; Round < 4; ++Round) {
++    auto Old = Colors;
++    std::map<std::string, std::string> Intern;
++    auto Refine = [&](Instruction *I, bool After) {
++      std::string K = seed(I, After);
++      if ((After && R.values.count(I)) || (!After && Used.count(I)))
++        return K;
++      auto C = [&](Value *V) {
++        auto T = Old.find(V);
++        return T == Old.end() ? seed(V, After) : T->second;
++      };
++      std::vector<std::string> Ops, Users;
++      if (auto *P = dyn_cast<PHINode>(I)) {
++        for (unsigned n = 0; n < P->getNumIncomingValues(); ++n)
++          Ops.push_back(C(P->getIncomingValue(n)) + "@" +
++                        seed(P->getIncomingBlock(n), After));
++        std::sort(Ops.begin(), Ops.end());
++      } else
++        for (auto &O : I->operands())
++          Ops.push_back(C(O));
++      for (auto *U : I->users())
++        if (auto *J = dyn_cast<Instruction>(U))
++          for (unsigned n = 0; n < J->getNumOperands(); ++n)
++            if (J->getOperand(n) == I)
++              Users.push_back(std::to_string(n) + ":" + C(J));
++      std::sort(Users.begin(), Users.end());
++      for (auto &X : Ops)
++        K += "/o" + X;
++      for (auto &X : Users)
++        K += "/u" + X;
++      auto T = Intern.find(K);
++      if (T == Intern.end())
++        T = Intern.emplace(K, "color:" + std::to_string(Intern.size())).first;
++      return T->second;
++    };
++    for (auto *I : AI)
++      Colors[I] = Refine(I, false);
++    for (auto *I : BI)
++      Colors[I] = Refine(I, true);
++  }
++  std::map<std::string, std::vector<Instruction *>> CX, CY;
++  for (auto *I : AI)
++    if (!Used.count(I))
++      CX[Colors[I]].push_back(I);
++  for (auto *I : BI)
++    if (!R.values.count(I))
++      CY[Colors[I]].push_back(I);
++  for (auto &KV : CY) {
++    auto T = CX.find(KV.first);
++    if (T != CX.end() && T->second.size() == 1 && KV.second.size() == 1 &&
++        compatible(*T->second[0], *KV.second[0]))
++      bind(T->second[0], KV.second[0], "unique-def-use-neighborhood", 95);
++  }
++  // Worklist propagation: unique exact keys resolve dependency chains without
++  // quadratic DP.
++  for (unsigned Round = 0; Round < 8; ++Round)
++    if (!exactRound())
++      break;
++  // Linear aligned chains: only bind after checking ALL operand identities,
++  // never numeric spelling.
++  bool Progress = true;
++  for (unsigned Round = 0; Round < 8 && Progress; ++Round) {
++    Progress = false;
++    for (auto &BP : R.blocks) {
++      std::vector<Instruction *> X, Y;
++      for (auto &I : *BP.second)
++        if (!isa<DbgInfoIntrinsic>(I))
++          X.push_back(&I);
++      for (auto &I : *const_cast<BasicBlock *>(BP.first))
++        if (!isa<DbgInfoIntrinsic>(I))
++          Y.push_back(&I);
++      if (X.size() != Y.size())
++        continue;
++      for (unsigned n = 0; n < X.size(); ++n) {
++        if (Used.count(X[n]) || R.values.count(Y[n]) ||
++            !compatible(*X[n], *Y[n]))
++          continue;
++        if (key(X[n], false, true) == key(Y[n], true, true)) {
++          Progress |= bind(X[n], Y[n], "aligned-exact-operands", 100);
++          continue;
++        }
++        // Final linear alignment for a changed pure computation: every SSA
++        // input must already have the same identity. Permit at most one literal
++        // change.
++        if (isa<PHINode>(X[n]) || X[n]->isTerminator() ||
++            X[n]->mayReadOrWriteMemory() || X[n]->mayHaveSideEffects())
++          continue;
++        unsigned Known = 0, ChangedConstants = 0;
++        bool Valid = true;
++        for (unsigned k = 0; k < X[n]->getNumOperands(); ++k) {
++          auto *XV = X[n]->getOperand(k), *YV = Y[n]->getOperand(k);
++          if (isa<Constant>(XV) && isa<Constant>(YV)) {
++            if (operandText(XV) != operandText(YV))
++              ++ChangedConstants;
++            continue;
++          }
++          auto T = R.values.find(YV);
++          if (T == R.values.end() || T->second != XV) {
++            Valid = false;
++            break;
++          }
++          ++Known;
++        }
++        if (Valid && Known && ChangedConstants <= 1)
++          Progress |= bind(X[n], Y[n], "aligned-verified-inputs", 85);
++      }
++    }
++  }
++  // Conservative modification candidates. Unique mutual best, known definitions
++  // must agree.
++  for (unsigned Round = 0; Round < 6; ++Round) {
++    bool Changed = false;
++    std::map<std::string, std::vector<Instruction *>> Buckets;
++    for (auto *X : AI)
++      if (!Used.count(X))
++        Buckets[std::string(X->getOpcodeName()) + typeKey(X->getType())]
++            .push_back(X);
++    struct Candidate {
++      Instruction *X;
++      Instruction *Y;
++      int Score;
++    };
++    std::vector<Candidate> C;
++    for (auto *Y : BI)
++      if (!R.values.count(Y)) {
++        auto &Bucket =
++            Buckets[std::string(Y->getOpcodeName()) + typeKey(Y->getType())];
++        // Avoid quadratic fallbacks on large ambiguous regions.
++        if (Bucket.size() > 256)
++          continue;
++        for (auto *X : Bucket) {
++          if (!compatible(*X, *Y))
++            continue;
++          auto BP = R.blocks.find(Y->getParent());
++          bool Local = BP != R.blocks.end() && BP->second == X->getParent();
++          int Score = Local ? 20 : 0;
++          unsigned Known = 0, Conflict = 0, Unknown = 0;
++          if (isa<PHINode>(X)) {
++            if (!Local)
++              continue;
++            Score += 10;
++          } else
++            for (unsigned n = 0; n < X->getNumOperands(); ++n) {
++              Value *XV = X->getOperand(n), *YV = Y->getOperand(n);
++              if (isa<BasicBlock>(XV)) {
++                auto T = R.blocks.find(cast<BasicBlock>(YV));
++                if (T != R.blocks.end() && T->second == XV) {
++                  Score += 4;
++                  ++Known;
++                }
++                continue;
++              }
++              if (isa<Constant>(XV) && isa<Constant>(YV)) {
++                if (operandText(XV) == operandText(YV)) {
++                  Score += 5;
++                  ++Known;
++                } else
++                  Score -= 1;
++                continue;
++              }
++              auto T = R.values.find(YV);
++              if (T != R.values.end()) {
++                if (T->second == XV) {
++                  Score += 8;
++                  ++Known;
++                } else
++                  ++Conflict;
++              } else
++                ++Unknown;
++            }
++          // A unique instruction role inside a matched block may legitimately
++          // change operands.
++          unsigned YCount = 0;
++          for (auto &J : *Y->getParent())
++            if (!R.values.count(&J) && compatible(*X, J))
++              ++YCount;
++          unsigned XCount = 0;
++          for (auto &J : *X->getParent())
++            if (!Used.count(&J) && compatible(J, *Y))
++              ++XCount;
++          bool UniqueRole = Local && XCount == 1 && YCount == 1;
++          if ((Conflict && !UniqueRole) || (!Local && Unknown) ||
++              (!Local && !Known))
++            continue;
++          if (UniqueRole)
++            Score += 15;
++          if (auto *P = dyn_cast<PHINode>(X)) {
++            auto *Q = cast<PHINode>(Y);
++            if (typeKey(P->getType()) != typeKey(Q->getType()))
++              continue;
++          }
++          if (Score >= 25)
++            C.push_back({X, Y, Score});
++        }
++      }
++    std::map<Instruction *, int> XB, YB;
++    std::map<Instruction *, unsigned> XC, YC;
++    for (auto &K : C) {
++      if (K.Score > XB[K.X]) {
++        XB[K.X] = K.Score;
++        XC[K.X] = 1;
++      } else if (K.Score == XB[K.X])
++        ++XC[K.X];
++      if (K.Score > YB[K.Y]) {
++        YB[K.Y] = K.Score;
++        YC[K.Y] = 1;
++      } else if (K.Score == YB[K.Y])
++        ++YC[K.Y];
++    }
++    for (auto &K : C)
++      if (K.Score == XB[K.X] && K.Score == YB[K.Y] && XC[K.X] == 1 &&
++          YC[K.Y] == 1)
++        Changed |= bind(K.X, K.Y, "typed-def-use-mutual-best", K.Score);
++    if (!Changed)
++      break;
++    exactRound();
++  }
++  // Record split/merge membership evidence from instructions whose identities
++  // span blocks.
++  for (auto &KV : R.values)
++    if (auto *Y = dyn_cast<Instruction>(KV.first))
++      if (auto *X = dyn_cast<Instruction>(KV.second)) {
++        auto T = R.blocks.find(Y->getParent());
++        if (T == R.blocks.end() || T->second != X->getParent())
++          R.regions.emplace_back(X->getParent(), Y->getParent());
++      }
++  return R;
++}
++} // namespace patchirm
+--- /dev/null
++++ b/src/Serialization.h
+@@ -0,0 +1,27 @@
++#pragma once
++#include "llvm/IR/Module.h"
++#include "llvm/IR/ModuleSlotTracker.h"
++#include "llvm/Transforms/Utils/Cloning.h"
++#include <map>
++#include <set>
++#include <string>
++namespace patchirm {
++class Serializer {
++  mutable llvm::ModuleSlotTracker Slots;
++  std::map<std::string, std::string> Metadata, Attributes;
++  std::string expand(const std::string &S,
++                     std::vector<std::string> &Stack) const;
++
++public:
++  explicit Serializer(llvm::Module &M);
++  std::string normalize(const std::string &S) const;
++  std::string instruction(const llvm::Instruction &I) const;
++  std::string global(const llvm::GlobalVariable &G) const;
++};
++void normalizeModule(llvm::Module &M);
++void nameBefore(llvm::Function &F);
++void sortPhi(llvm::Function &F);
++std::set<const llvm::GlobalVariable *>
++referencedGlobals(llvm::Module &M, const std::vector<std::string> &Functions);
++void matchGlobalNames(llvm::Module &Before, llvm::Module &After);
++} // namespace patchirm
+--- /dev/null
++++ b/src/Serialization.cpp
+@@ -0,0 +1,213 @@
++#include "Serialization.h"
++#include "Matching.h"
++#include "llvm/IR/DebugInfo.h"
++#include "llvm/IR/GlobalVariable.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/Support/raw_ostream.h"
++#include <algorithm>
++#include <cctype>
++#include <functional>
++#include <sstream>
++namespace patchirm {
++using namespace llvm;
++namespace {
++// Scan LLVM tokens once. Quoted strings are copied verbatim; generated text is
++// never rescanned.
++std::string
++rewrite(const std::string &S,
++        const std::function<std::string(char, const std::string &)> &Fn) {
++  std::string R;
++  bool Quoted = false;
++  for (size_t i = 0; i < S.size();) {
++    char C = S[i];
++    if (C == '"') {
++      Quoted = !Quoted;
++      R += C;
++      ++i;
++      continue;
++    }
++    if (Quoted && C == '\\' && i + 1 < S.size()) {
++      R += S.substr(i, 2);
++      i += 2;
++      continue;
++    }
++    if (!Quoted && (C == '!' || C == '#') && i + 1 < S.size() &&
++        std::isdigit(static_cast<unsigned char>(S[i + 1]))) {
++      size_t j = i + 1;
++      while (j < S.size() && std::isdigit(static_cast<unsigned char>(S[j])))
++        ++j;
++      R += Fn(C, S.substr(i + 1, j - i - 1));
++      i = j;
++    } else {
++      R += C;
++      ++i;
++    }
++  }
++  return R;
++}
++} // namespace
++Serializer::Serializer(Module &M) : Slots(&M, true) {
++  std::string S;
++  raw_string_ostream OS(S);
++  M.print(OS, nullptr);
++  OS.flush();
++  std::istringstream In(S);
++  std::string L;
++  while (std::getline(In, L)) {
++    if (L.size() > 1 && L[0] == '!' &&
++        std::isdigit(static_cast<unsigned char>(L[1]))) {
++      size_t P = L.find(" = ");
++      if (P != std::string::npos)
++        Metadata[L.substr(1, P - 1)] = L.substr(P + 3);
++    }
++    if (L.rfind("attributes #", 0) == 0) {
++      size_t P = L.find(" = ");
++      if (P != std::string::npos)
++        Attributes[L.substr(12, P - 12)] = L.substr(P + 3);
++    }
++  }
++}
++std::string Serializer::expand(const std::string &S,
++                               std::vector<std::string> &Stack) const {
++  return rewrite(S, [&](char C, const std::string &N) {
++    if (C == '#') {
++      auto T = Attributes.find(N);
++      return T == Attributes.end() ? "#" + N : "attrs" + T->second;
++    }
++    auto T = Metadata.find(N);
++    if (T == Metadata.end())
++      return "!" + N;
++    auto P = std::find(Stack.begin(), Stack.end(), N);
++    if (P != Stack.end())
++      return std::string("!cycle") +
++             std::to_string(std::distance(P, Stack.end()));
++    Stack.push_back(N);
++    auto R = expand(T->second, Stack);
++    Stack.pop_back();
++    return R;
++  });
++}
++std::string Serializer::normalize(const std::string &S) const {
++  std::vector<std::string> Stack;
++  return expand(S, Stack);
++}
++std::string Serializer::instruction(const Instruction &I) const {
++  Slots.incorporateFunction(*I.getFunction());
++  std::string S;
++  raw_string_ostream OS(S);
++  I.print(OS, Slots);
++  OS.flush();
++  return normalize(S);
++}
++std::string Serializer::global(const GlobalVariable &G) const {
++  std::string S;
++  raw_string_ostream OS(S);
++  G.print(OS, Slots);
++  OS.flush();
++  return normalize(S);
++}
++void normalizeModule(Module &M) {
++  StripDebugInfo(M);
++  for (auto &F : M)
++    for (auto &B : F)
++      for (auto &I : B)
++        I.setMetadata("DIAssignID", nullptr);
++  for (auto &G : M.globals())
++    G.setMetadata("dbg", nullptr);
++}
++void nameBefore(Function &F) {
++  // Reserve the bb namespace, including names already used by SSA definitions.
++  unsigned N = 0;
++  for (auto &A : F.args())
++    if (!A.hasName() || A.getName().starts_with("bb"))
++      A.setName("v_arg" + std::to_string(N++));
++  N = 0;
++  for (auto &B : F) {
++    B.setName("patch.block.tmp." + std::to_string(N++));
++    for (auto &I : B)
++      if (!I.getType()->isVoidTy() &&
++          (!I.hasName() || I.getName().starts_with("bb")))
++        I.setName("v" + std::to_string(N++));
++  }
++  N = 0;
++  for (auto &B : F)
++    B.setName("bb" + std::to_string(N++));
++}
++void sortPhi(Function &F) {
++  for (auto &B : F)
++    for (auto &I : B)
++      if (auto *P = dyn_cast<PHINode>(&I)) {
++        std::vector<std::pair<BasicBlock *, Value *>> V;
++        for (unsigned n = 0; n < P->getNumIncomingValues(); ++n)
++          V.emplace_back(P->getIncomingBlock(n), P->getIncomingValue(n));
++        std::stable_sort(V.begin(), V.end(), [](auto &X, auto &Y) {
++          return X.first->getName() < Y.first->getName();
++        });
++        for (unsigned n = 0; n < V.size(); ++n) {
++          P->setIncomingBlock(n, V[n].first);
++          P->setIncomingValue(n, V[n].second);
++        }
++      }
++}
++std::set<const GlobalVariable *>
++referencedGlobals(Module &M, const std::vector<std::string> &Functions) {
++  std::set<const GlobalVariable *> R;
++  std::set<const Value *> Seen;
++  std::function<void(const Value *)> Visit = [&](const Value *V) {
++    if (!Seen.insert(V).second)
++      return;
++    if (auto *G = dyn_cast<GlobalVariable>(V)) {
++      R.insert(G);
++      if (G->hasInitializer())
++        Visit(G->getInitializer());
++      return;
++    }
++    if (isa<Function>(V))
++      return;
++    if (auto *U = dyn_cast<User>(V))
++      for (auto &O : U->operands())
++        Visit(O);
++  };
++  if (Functions.empty()) {
++    for (auto &G : M.globals())
++      R.insert(&G);
++  } else
++    for (auto &N : Functions)
++      if (auto *F = M.getFunction(N))
++        for (auto &B : *F)
++          for (auto &I : B)
++            for (auto &O : I.operands())
++              Visit(O);
++  return R;
++}
++void matchGlobalNames(Module &A, Module &B) {
++  auto Key = [](GlobalVariable &G) {
++    return typeKey(G.getValueType()) + ":" + operandText(G.getInitializer());
++  };
++  std::map<std::string, std::vector<GlobalVariable *>> X, Y;
++  for (auto &G : A.globals())
++    if (G.hasLocalLinkage() && G.isConstant() && G.hasInitializer())
++      X[Key(G)].push_back(&G);
++  for (auto &G : B.globals())
++    if (G.hasLocalLinkage() && G.isConstant() && G.hasInitializer())
++      Y[Key(G)].push_back(&G);
++  std::map<GlobalVariable *, std::string> Names;
++  std::set<std::string> Taken;
++  for (auto &KV : Y) {
++    auto T = X.find(KV.first);
++    if (T != X.end() && T->second.size() == 1 && KV.second.size() == 1) {
++      Names[KV.second[0]] = T->second[0]->getName().str();
++      Taken.insert(T->second[0]->getName().str());
++    }
++  }
++  // Move colliding unpaired globals away before applying a permutation.
++  unsigned N = 0;
++  for (auto &G : B.globals())
++    if (!Names.count(&G) && Taken.count(G.getName().str()))
++      G.setName("patch.global.new." + std::to_string(N++));
++  for (auto &KV : Names)
++    KV.first->setName("patch.global.tmp." + std::to_string(N++));
++  for (auto &KV : Names)
++    KV.first->setName(KV.second);
++}
++} // namespace patchirm
+--- /dev/null
++++ b/src/Representation.h
+@@ -0,0 +1,23 @@
++#pragma once
++#include "Serialization.h"
++#include "llvm/IR/Instruction.h"
++#include <map>
++#include <set>
++namespace patchirm {
++// Optional representation pass, after identities and final Value names are
++// fixed.
++class InlineRepresentation {
++  const Serializer &Render;
++  std::set<const llvm::Instruction *> Candidates;
++  unsigned MaxDepth;
++  std::string rewrite(const std::string &Text, unsigned Depth,
++                      std::set<const llvm::Instruction *> &Used) const;
++
++public:
++  InlineRepresentation(const Serializer &R,
++                       std::set<const llvm::Instruction *> C, unsigned Depth)
++      : Render(R), Candidates(std::move(C)), MaxDepth(Depth) {}
++  std::string instruction(const llvm::Instruction &I,
++                          std::set<const llvm::Instruction *> &Used) const;
++};
++} // namespace patchirm
+--- /dev/null
++++ b/src/Representation.cpp
+@@ -0,0 +1,85 @@
++#include "Representation.h"
++#include "Matching.h"
++#include "llvm/IR/Instructions.h"
++#include <cctype>
++namespace patchirm {
++using namespace llvm;
++std::string
++InlineRepresentation::rewrite(const std::string &T, unsigned Depth,
++                              std::set<const Instruction *> &Used) const {
++  if (Depth >= MaxDepth)
++    return T;
++  std::map<std::string, const Instruction *> Names;
++  for (auto *I : Candidates)
++    Names[operandText(I)] = I;
++  std::string R;
++  bool Quoted = false;
++  for (size_t n = 0; n < T.size();) {
++    char C = T[n];
++    if (C == '"') {
++      Quoted = !Quoted;
++      R += C;
++      ++n;
++      continue;
++    }
++    if (Quoted && C == '\\' && n + 1 < T.size()) {
++      R += T.substr(n, 2);
++      n += 2;
++      continue;
++    }
++    if (!Quoted && C == '%') {
++      size_t End = n + 1;
++      if (End < T.size() && T[End] == '"') {
++        ++End;
++        while (End < T.size()) {
++          if (T[End] == '\\' && End + 1 < T.size()) {
++            End += 2;
++            continue;
++          }
++          if (T[End++] == '"')
++            break;
++        }
++      } else
++        while (End < T.size() &&
++               (std::isalnum(static_cast<unsigned char>(T[End])) ||
++                T[End] == '_' || T[End] == '.' || T[End] == '$' ||
++                T[End] == '-'))
++          ++End;
++      auto Name = T.substr(n, End - n);
++      auto It = Names.find(Name);
++      if (It != Names.end()) {
++        auto *I = It->second;
++        std::string Expr = Render.instruction(*I);
++        auto Equal = Expr.find(" = ");
++        if (Equal != std::string::npos) {
++          Expr = Expr.substr(Equal + 3);
++          std::set<const Instruction *> Nested;
++          Expr = "(" + rewrite(Expr, Depth + 1, Nested) + ")";
++          if (Expr.size() <= Render.instruction(*I).size() + 12) {
++            R += Expr;
++            Used.insert(I);
++            Used.insert(Nested.begin(), Nested.end());
++            n = End;
++            continue;
++          }
++        }
++      }
++      R += Name;
++      n = End;
++    } else {
++      R += C;
++      ++n;
++    }
++  }
++  return R;
++}
++std::string
++InlineRepresentation::instruction(const Instruction &I,
++                                  std::set<const Instruction *> &Used) const {
++  auto T = Render.instruction(I);
++  auto Equal = T.find(" = ");
++  if (Equal != std::string::npos)
++    return T.substr(0, Equal + 3) + rewrite(T.substr(Equal + 3), 0, Used);
++  return rewrite(T, 0, Used);
++}
++} // namespace patchirm
+--- /dev/null
++++ b/tests/test_v2.py
+@@ -0,0 +1,152 @@
++#!/usr/bin/env python3
++import pathlib,subprocess,tempfile,sys,json
++BIN=str(pathlib.Path(sys.argv[1]).resolve()) if len(sys.argv)>1 else str(pathlib.Path('build/patchir-m').resolve())
++
++def diff(a,b,*opts):
++ with tempfile.TemporaryDirectory() as tmp:
++  p=pathlib.Path(tmp)
++  for n,s in [('a',a),('b',b)]:
++   (p/(n+'.ll')).write_text(s)
++   v=subprocess.run(['opt-18','-passes=verify','-disable-output',str(p/(n+'.ll'))],capture_output=True,text=True);assert v.returncode==0,v.stderr
++  r=subprocess.run([BIN,'diff','--before',str(p/'a.ll'),'--after',str(p/'b.ll'),*opts],capture_output=True,text=True)
++  assert r.returncode==0,r.stderr
++  return r.stdout
++
++def f(body,args='i32 %x'):return 'define i32 @f('+args+') {\n'+body+'\n}\n'
++
++def test_name_cycle():
++ a=f('entry:\n %a = add i32 %x, 1\n %b = mul i32 %a, 2\n ret i32 %b')
++ b=f('entry:\n %b = add i32 %x, 1\n %a = mul i32 %b, 2\n ret i32 %a')
++ assert diff(a,b)=='',diff(a,b)
++
++def test_phi():
++ a=f('entry:\n br i1 true, label %l, label %r\nl:\n br label %j\nr:\n br label %j\nj:\n %p = phi i32 [ %x, %l ], [ 2, %r ]\n ret i32 %p')
++ b=a.replace('[ %x, %l ], [ 2, %r ]','[ 2, %r ], [ %x, %l ]').replace('%l','%left').replace('\nl:','\nleft:')
++ assert diff(a,b)=='',diff(a,b)
++
++def test_scope():
++ a='@unused = global i32 1\n'+f('entry:\n ret i32 %x')
++ assert diff(a,a.replace('global i32 1','global i32 2'),'--function','f')==''
++
++def test_move():
++ a=f('entry:\n %a = add i32 %x, 1\n br label %tail\ntail:\n ret i32 %a')
++ b=f('entry:\n br label %tail\ntail:\n %a = add i32 %x, 1\n ret i32 %a')
++ assert diff(a,b)=='',diff(a,b)
++
++def test_argument_insert():
++ a=f('entry:\n %a = add i32 %y, 1\n ret i32 %a','ptr %path, i32 %y')
++ b=f('entry:\n %a = add i32 %y, 1\n ret i32 %a','ptr %path, i1 %flag, i32 %y')
++ s=diff(a,b);assert ' add ' not in s and ' ret ' not in s,s
++
++def test_global_rename():
++ a='@.str.1 = private constant [2 x i8] c"a\\00"\ndefine ptr @f() {\n ret ptr @.str.1\n}\n'
++ assert diff(a,a.replace('.str.1','.str.2'),'--function','f')==''
++
++def test_attributes():
++ a='declare void @g()\n'+f('entry:\n call void @g() #0\n ret i32 %x')+'attributes #0 = { nounwind }\n'
++ b=a.replace('#0','#9')
++ assert diff(a,b)=='',diff(a,b)
++ assert diff(a,b.replace('nounwind','cold'))!=''
++
++def test_metadata_content():
++ a='define void @other(ptr %p) {\n store i32 0, ptr %p, !nontemporal !0\n ret void\n}\n'+f('entry:\n %v = load i32, ptr null, !range !1\n ret i32 %v')+'!0 = !{i32 1}\n!1 = !{i32 0, i32 8}\n'
++ b=a.replace('!0','!9').replace('!1','!8')
++ assert diff(a,b)=='',diff(a,b)
++ changed=b.replace('i32 0, i32 8','i32 0, i32 9')
++ result=diff(a,changed,'--function','f')
++ assert '!range !{i32 0, i32 8}' in result and '!range !{i32 0, i32 9}' in result,result
++
++def test_numeric_slots():
++ a='define i32 @f(i32 %0) {\n %2 = add i32 %0, 1\n %3 = mul i32 %2, 2\n ret i32 %3\n}\n'
++ b='define i32 @f(i32 %a) {\nentry:\n %b = add i32 %a, 1\n %c = mul i32 %b, 2\n ret i32 %c\n}\n'
++ assert diff(a,b)=='',diff(a,b)
++
++def test_phi_type_constraint():
++ a='define void @f(ptr %p, i64 %n) {\nentry:\n br label %join\njoin:\n %a = phi ptr [ %p, %entry ]\n ret void\n}\n'
++ b=a.replace('phi ptr [ %p','phi i64 [ %n')
++ text=diff(a,b)
++ assert '-   %a = phi ptr' in text and 'phi i64' in text,text
++
++def test_global_dependency_closure():
++ a='@leaf = private constant i32 1\n@ptr = private constant ptr @leaf\n@unused = constant i32 99\ndefine ptr @f() {\n ret ptr @ptr\n}\n'
++ text=diff(a,a.replace('i32 1\n','i32 2\n').replace('i32 99','i32 88'),'--function','f')
++ assert '@leaf' in text and '@unused' not in text,text
++
++def test_meaningful_function_attribute():
++ a=f('entry:\n ret i32 %x').replace(') {',') nounwind {')
++ assert diff(a,a.replace('nounwind','cold'))!=''
++
++def test_cyclic_metadata():
++ a='define void @f() {\nentry:\n br label %loop\nloop:\n br label %loop, !llvm.loop !0\n}\n!0 = distinct !{!0, !1}\n!1 = !{!"llvm.loop.unroll.disable"}\n'
++ b=a.replace('!0','!9').replace('!1','!8')
++ assert diff(a,b)=='',diff(a,b)
++ text=diff(a,b.replace('unroll.disable','unroll.enable'))
++ assert 'unroll.disable' in text and 'unroll.enable' in text,text
++
++def test_memory_order_change():
++ a='define void @f(ptr %p) {\n store i32 1, ptr %p\n store i32 2, ptr %p\n ret void\n}\n'
++ b=a.replace('i32 1','i32 9').replace('i32 2','i32 1').replace('i32 9','i32 2')
++ assert diff(a,b)!='','Memory order changed but diff is empty'
++
++def test_argument_reorder():
++ a=f('entry:\n %v = sub i32 %x, %y\n ret i32 %v','i32 %x, i32 %y')
++ b=a.replace('i32 %x, i32 %y','i32 %y, i32 %x')
++ assert diff(a,b)!='','Parameter contract changed but diff is empty'
++
++def test_inline_optional():
++ a=f('entry:\n ret i32 %x')
++ b=f('entry:\n %v = add i32 %x, 1\n ret i32 %v')
++ plain=diff(a,b);compact=diff(a,b,'--inline')
++ assert 'add i32' in compact and plain!=compact,(plain,compact)
++ assert '%v = add' not in compact,compact
++
++def test_referenced_type_layout():
++ a='%S = type { i32, i32 }\ndefine ptr @f(ptr %p) {\n %a = getelementptr %S, ptr %p, i32 0, i32 1\n ret ptr %a\n}\n'
++ text=diff(a,a.replace('{ i32, i32 }','{ i64, i32 }'),'--function','f')
++ assert 'type { i32, i32 }' in text and 'type { i64, i32 }' in text,text
++
++def test_callee_attributes():
++ a='declare void @g() nounwind\ndefine void @f() {\n call void @g()\n ret void\n}\n'
++ b=a.replace('nounwind','cold')
++ assert diff(a,b)!=''
++ assert diff(a,b,'--function','f')!=''
++
++def test_large_constant_edit():
++ body='entry:\n %v0 = add i32 %x, 1\n'+'\n'.join(f' %v{i} = add i32 %v{i-1}, 1' for i in range(1,2000))+'\n ret i32 %v1999'
++ a=f(body);b=a.replace('add i32 %x, 1','add i32 %x, 2')
++ text=diff(a,b)
++ assert sum(x.startswith('+') for x in text.splitlines())==1,text[:400]
++ assert sum(x.startswith('-') for x in text.splitlines())==1,text[:400]
++
++def test_phi_incoming_add_delete():
++ a=f('entry:\n br i1 true, label %l, label %r\nl:\n br label %j\nr:\n br label %j\nj:\n %p = phi i32 [ %x, %l ], [ 2, %r ]\n ret i32 %p')
++ b=a.replace('label %r\nl:', 'label %third\nthird:\n br label %j\nl:').replace('[ 2, %r ]','[ 2, %r ], [ 3, %third ]')
++ for before,after in [(a,b),(b,a)]:
++  text=diff(before,after)
++  phis=[l for l in text.splitlines() if 'phi i32' in l]
++  assert len(phis)==2,text
++  assert all('%l' not in l and '%r' not in l and '%third' not in l for l in phis),text
++  assert any('[ 3, %bb' in l for l in phis),text
++
++def test_quoted_ssa_and_literal():
++ a='@g = private constant [3 x i8] c"%a\\00"\n'+f('entry:\n %"a x" = add i32 %x, 1\n %b = mul i32 %"a x", 2\n ret i32 %b')
++ b=a.replace('%"a x"','%b').replace('%b = mul','%"a x" = mul').replace('ret i32 %b','ret i32 %"a x"')
++ assert diff(a,b)=='',diff(a,b)
++
++def test_diagnostics_deterministic():
++ a=f('entry:\n %a = add i32 %x, 1\n ret i32 %a')
++ with tempfile.TemporaryDirectory() as t:
++  p=pathlib.Path(t)/'pairs.json'
++  diff(a,a,'--diagnostics',str(p));first=p.read_text();d=json.loads(first)
++  assert len([x for x in d['pairs'] if x['kind']=='instruction'])==2
++  assert all(x['operand_conflicts']==0 for x in d['pairs'])
++  for _ in range(3):
++   diff(a,a,'--diagnostics',str(p));assert p.read_text()==first
++
++if __name__=='__main__':
++ failures=0
++ for name,test in list(globals().items()):
++  if name.startswith('test_'):
++   try:test();print(name,'PASS')
++   except AssertionError as e:failures+=1;print(name,'FAIL',str(e))
++ sys.exit(bool(failures))
+--- /dev/null
++++ b/tests/test_plugin.py
+@@ -0,0 +1,9 @@
++import pathlib,subprocess,sys,tempfile
++root=pathlib.Path(__file__).resolve().parents[1];binary=pathlib.Path(sys.argv[1]);plugin=pathlib.Path(sys.argv[2]);case=root/'tests/fixtures/operand_change'
++with tempfile.TemporaryDirectory() as d:
++ output=pathlib.Path(d)/'plugin.patchir'
++ before=str(case/'before.ll');after=str(case/'after.ll')
++ r=subprocess.run(['opt-18','-load-pass-plugin',str(plugin),f'-passes=patchir-diff<{before};output={output}>','-disable-output',after],capture_output=True,text=True);assert r.returncode==0,r.stderr
++ cli=subprocess.run([str(binary),'diff','--before',before,'--after',after],capture_output=True,text=True,check=True)
++ assert output.read_text()==cli.stdout,(output.read_text(),cli.stdout)
++ print('Plugin loaded, dual-module core diff matches CLI')
+--- /dev/null
++++ b/tests/evaluate_matching.py
+@@ -0,0 +1,13 @@
++#!/usr/bin/env python3
++"""Compare emitted identities against separately authored complete synthetic truth."""
++import json,pathlib,subprocess,tempfile,csv,sys
++r=pathlib.Path(__file__).resolve().parents[1];binary=sys.argv[1] if len(sys.argv)>1 else str(r/'build/patchir-m');rows=[]
++truth=json.loads((r/'tests/matching_truth.json').read_text())
++with tempfile.TemporaryDirectory() as d:
++ for name,expected in truth.items():
++  p=r/'tests/regression'/name;diag=pathlib.Path(d)/'pairs.json'
++  v=subprocess.run([binary,'diff','--before',str(p/'before.ll'),'--after',str(p/'after.ll'),'--diagnostics',str(diag)],capture_output=True,text=True);assert v.returncode==0,v.stderr
++  actual={(x['before'],x['after']) for x in json.loads(diag.read_text())['pairs'] if x['kind']=='instruction'};expected=set(map(tuple,expected));correct=len(actual&expected);wrong=len(actual-expected);missed=len(expected-actual)
++  rows.append(dict(scenario=name,matched=len(actual),correct=correct,wrong_matches=wrong,missed_matches=missed,precision=correct/len(actual) if actual else 1,recall=correct/len(expected) if expected else 1))
++with (r/'artifacts/matching_accuracy.csv').open('w') as f:w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
++print(rows);sys.exit(any(x['wrong_matches'] or x['missed_matches'] for x in rows))
+--- /dev/null
++++ b/tests/matching_truth.json
+@@ -0,0 +1,17 @@
++{
++  "A1_no_change": [["b0:i0", "b0:i0"], ["b0:i1", "b0:i1"]],
++  "A2_constant": [["b0:i0", "b0:i0"], ["b0:i1", "b0:i1"]],
++  "A3_instruction_add": [["b0:i0", "b0:i0"], ["b0:i1", "b0:i2"]],
++  "A4_instruction_delete": [["b0:i0", "b0:i0"], ["b0:i2", "b0:i1"]],
++  "A5_operand": [["b0:i0", "b0:i0"], ["b0:i1", "b0:i1"]],
++  "A6_opcode": [["b0:i1", "b0:i1"]],
++  "A7_parameter": [["b0:i0", "b0:i0"], ["b0:i1", "b0:i1"]],
++  "B7_block_membership": [["b0:i0", "b1:i0"], ["b0:i1", "b0:i0"], ["b1:i0", "b1:i1"]],
++  "C1_ssa_renumber": [["b0:i0", "b0:i0"], ["b0:i1", "b0:i1"]],
++  "C2_def_use": [["b0:i0", "b0:i0"], ["b0:i1", "b0:i1"], ["b0:i2", "b0:i2"], ["b0:i3", "b0:i3"]],
++  "C3_same_opcode": [["b0:i0", "b0:i0"], ["b0:i1", "b0:i1"], ["b0:i2", "b0:i2"], ["b0:i3", "b0:i3"]],
++  "E1_single_move": [["b0:i0", "b1:i0"], ["b0:i1", "b0:i0"], ["b1:i0", "b1:i1"]],
++  "E2_sequence_move": [["b0:i0", "b1:i0"], ["b0:i1", "b1:i1"], ["b0:i2", "b0:i0"], ["b1:i0", "b1:i2"]],
++  "E3_move_preserve_use": [["b0:i0", "b1:i0"], ["b0:i1", "b0:i0"], ["b1:i0", "b1:i1"]],
++  "E4_move_change_user": [["b0:i0", "b1:i0"], ["b0:i1", "b0:i0"], ["b1:i0", "b1:i1"]]
++}
+--- /dev/null
++++ b/scripts/freeze_real_cases.py
+@@ -0,0 +1,14 @@
++#!/usr/bin/env python3
++"""Copy first 20 original modules and source diffs, retaining content hashes."""
++import hashlib,itertools,json,pathlib,shutil
++p=pathlib.Path.home()/'projects/patchdec/runs/clang18_full_llvm_project45/batch-16/normalized/train.jsonl'
++out=pathlib.Path(__file__).resolve().parents[1]/'tests/real_cases';out.mkdir(exist_ok=True)
++rows=[]
++for i,l in enumerate(itertools.islice(p.open(),20),1):
++ d=json.loads(l);r={k:d.get(k) for k in ('sample_id','function_name','source_diff','file_before','file_after','optimization','architecture','compiler_version')};r['index']=i
++ for side in ('before','after'):
++  src=pathlib.Path(d['metadata']['module_ir_'+side]);digest=hashlib.sha256(src.read_bytes()).hexdigest();dst=out/(digest+'.ll')
++  if not dst.exists():shutil.copyfile(src,dst)
++  r['module_ir_'+side]=dst.name;r['sha256_'+side]=digest
++ rows.append(r)
++(out/'manifest.json').write_text(json.dumps(rows,ensure_ascii=False,indent=2)+'\n');print(len(rows),'cases;',len(list(out.glob('*.ll'))),'unique modules')
+--- /dev/null
++++ b/scripts/evaluate_v2.py
+@@ -0,0 +1,22 @@
++#!/usr/bin/env python3
++"""Re-evaluate immutable real modules; keep failures and pairing evidence."""
++import argparse,csv,hashlib,json,pathlib,subprocess,time
++R=pathlib.Path(__file__).resolve().parents[1]
++p=argparse.ArgumentParser();p.add_argument('--bin',default=str(R/'build/patchir-m'));p.add_argument('--timeout',type=float,default=60);a=p.parse_args()
++out=R/'artifacts/v2-real';out.mkdir(exist_ok=True);rows=[];md=['# 真实前 20 例：v2 重新评估\n\n函数范围，仅包含引用闭包内全局变量。默认关闭内联。匹配数并非匹配准确率。\n']
++for row in json.loads((R/'tests/real_cases/manifest.json').read_text()):
++ n=row['index'];case=out/f'{n:02d}';case.mkdir(exist_ok=True);paths=[];start=time.perf_counter();status='OK';error='';patch='';stats=''
++ try:
++  for side in ('before','after'):
++   path=R/'tests/real_cases'/row['module_ir_'+side];assert hashlib.sha256(path.read_bytes()).hexdigest()==row['sha256_'+side]
++   v=subprocess.run(['opt-18','-passes=verify','-disable-output',str(path)],text=True,capture_output=True,timeout=a.timeout);assert v.returncode==0,v.stderr;paths.append(path)
++  cmd=[a.bin,'diff','--before',str(paths[0]),'--after',str(paths[1]),'--function',row['function_name'],'--diagnostics',str(case/'pairs.json'),'--statistics']
++  r=subprocess.run(cmd,capture_output=True,text=True,timeout=a.timeout);assert r.returncode==0,r.stderr;patch=r.stdout;stats=r.stderr
++  diag=json.loads((case/'pairs.json').read_text());assert all(x['type_compatible'] for x in diag['pairs'])
++ except (AssertionError,OSError,subprocess.TimeoutExpired) as e:status='ERROR';error=str(e)
++ (case/'diff.patchir').write_text(patch);(case/'statistics.txt').write_text(stats+error)
++ rows.append(dict(index=n,function=row['function_name'],optimization=row['optimization'],status=status,elapsed_seconds=round(time.perf_counter()-start,5),lines=len(patch.splitlines()),added=sum(l.startswith('+') for l in patch.splitlines()),deleted=sum(l.startswith('-') for l in patch.splitlines()),error=error))
++ md += [f'## {n}: {row["function_name"]} ({row["optimization"]})\n\n状态：{status}\n\n### 源代码 diff\n\n```diff\n{row["source_diff"]}\n```\n\n### PatchIR diff\n\n```diff\n{patch or "(empty)"}\n```\n\n```text\n{stats+error}\n```\n']
++ print(n,row['function_name'],status,len(patch.splitlines()),flush=True)
++with (out/'summary.csv').open('w') as f:w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
++(out/'examples.md').write_text('\n'.join(md));raise SystemExit(any(x['status']!='OK' for x in rows))
+--- /dev/null
++++ b/scripts/benchmark_v2.py
+@@ -0,0 +1,20 @@
++#!/usr/bin/env python3
++"""Repeated wall-time and GNU time peak RSS for identical and one-edit modules."""
++import argparse,csv,pathlib,re,statistics,subprocess,tempfile,time
++R=pathlib.Path(__file__).resolve().parents[1];p=argparse.ArgumentParser();p.add_argument('--repeats',type=int,default=3);p.add_argument('--timeout',type=float,default=60);p.add_argument('--bin',default=str(R/'build/patchir-m'));a=p.parse_args();rows=[]
++with tempfile.TemporaryDirectory() as tmp:
++ tmp=pathlib.Path(tmp)
++ for n in (10,100,1000,10000):
++  body=['define i32 @scale(i32 %x) {','entry:']+[f' %v{i} = add i32 '+('%x' if i==0 else f'%v{i-1}')+', 1' for i in range(n-1)]+[f' ret i32 %v{n-2}','}'];text='\n'.join(body)+'\n';before=tmp/'before.ll';after=tmp/'after.ll';before.write_text(text)
++  for workload in ('identical','constant-edit'):
++   after.write_text(text if workload=='identical' else text.replace('add i32 %x, 1','add i32 %x, 2'))
++   for path in (before,after):subprocess.run(['opt-18','-passes=verify','-disable-output',str(path)],check=True,capture_output=True)
++   for repeat in range(a.repeats):
++    t=time.perf_counter();status='PASS';rss=matched=size='NA'
++    try:
++     r=subprocess.run(['/usr/bin/time','-f','RSS_KB=%M',a.bin,'diff','--before',str(before),'--after',str(after),'--statistics'],capture_output=True,text=True,timeout=a.timeout)
++     status='PASS' if r.returncode==0 else 'FAIL';m=re.search(r'RSS_KB=(\d+)',r.stderr);rss=int(m[1]) if m else 'NA';m=re.search(r'instructions_matched=(\d+)',r.stderr);matched=int(m[1]) if m else 'NA';size=len(r.stdout.encode())
++    except subprocess.TimeoutExpired:status='TIMEOUT'
++    rows.append(dict(instructions=n,workload=workload,repeat=repeat+1,status=status,elapsed_seconds=round(time.perf_counter()-t,6),peak_rss_kb=rss,matched_instructions=matched,output_bytes=size))
++with (R/'artifacts/performance_repeated.csv').open('w') as f:w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
++print('Repeated measurements:',len(rows));raise SystemExit(any(r['status']!='PASS' for r in rows))
+--- /dev/null
++++ b/scripts/report_v2.py
+@@ -0,0 +1,57 @@
++#!/usr/bin/env python3
++"""Build a factual report from current verification artifacts; never alter oracles."""
++import csv,json,pathlib,statistics,difflib
++R=pathlib.Path(__file__).resolve().parents[1]
++def read(p):return list(csv.DictReader((R/p).open()))
++summary=read('test_summary.csv');accuracy=read('artifacts/matching_accuracy.csv');real=read('artifacts/v2-real/summary.csv');perf=read('artifacts/performance_repeated.csv')
++notes={
++'B3_block_add':'与 B5 输入相同，但预期要求删除再新增 ret；v2 保留 ret 身份。',
++'B4_block_delete':'与 B6 输入相同，但预期要求删除再新增 ret；v2 保留 ret 身份。',
++'C5_phi_block':'实际已表达 value/predecessor 变化；按 bb 排序输出与原预期 pair 顺序不同。',
++'C7_phi_add':'实际新增前驱及 incoming 正确；旧 expected 在同一函数中重复 FUNC 头。',
++'C8_phi_delete':'实际删除前驱及 incoming；区段顺序和 PHI pair 排序不同。'}
++lines=['# PatchIR-M v2 实现与验证报告','',
++'本轮重构已落地，保持 bbN、LLVM-like +/- 输出。原始 LLVM IR、旧 expected.patchir 和旧断言未修改；未提交 Git。旧 v1.0.1 报告保存在 artifacts/v2-baseline/REPORT-v1.0.1.md。',
++'', '## 实现内容','',
++'- src/Matching.cpp：类型约束、参数使用关系及 spill-slot 锚点、入口/内容锚点、CFG/循环/支配证据、全局块分配、函数级 def-use 指令匹配、跨块成员关系与保守回退。',
++'- src/Serialization.cpp：克隆 Module、Value 层命名、冲突消解、PHI pair 排序、共享 ModuleSlotTracker、Metadata/Attribute 内容展开、相关全局引用闭包及私有常量内容匹配。',
++'- src/PatchIR.cpp：身份建立后生成差分，引用类型布局及被调用函数声明依赖，参数顺序变化与内存操作顺序变化保留，输出独立配对 JSON。规范化函数再次通过 LLVM Verifier。',
++'- src/Representation.cpp：可选后置内联，默认关闭，完整保留 LLVM 打印的 flags 和操作数。',
++'- plugin/PatchIRPassPlugin.cpp：共享 LLVM 链接，新增显式 Before 路径的双 Module Pass；原 snapshot 保留。',
++'', '## 验证结果','',
++'CTest：4/4 通过（原集成、插件 CLI 一致性、人工身份真值、新正确性集）。正确性集包含 '+str(sum(l.startswith('test_') and l.endswith('PASS') for l in (R/'artifacts/v2-correctness.log').read_text().splitlines()))+' 个检查，覆盖 SSA 名称置换、数字槽位、PHI、全局依赖、属性/循环 Metadata、引用布局、效果顺序、参数重排、可选内联、长数据流链及诊断确定性。',
++'',f'旧严格文本测试：{sum(x["status"]=="PASS" for x in summary)}/{len(summary)} PASS。未改变预期、未跳过失败；该脚本仍以非零退出。初始 v1.0.1 为 15/33。',
++'', '| 场景 | 状态 | 说明 |','|---|---|---|']
++for x in summary:lines.append(f'| {x["scenario"]} | {x["status"]} | {notes.get(x["scenario"],"")} |')
++lines += ['', '5 项文本失败的差异均保存在各 fixture 的 actual.patchir。B3/B5 和 B4/B6 分别具有完全相同输入但要求不同输出，无法同时满足；原预期仍原样保留。PHI incoming 的新增/删除及 pair 规范化另外由 test_phi_incoming_add_delete、test_phi 等不依赖这些旧格式契约的测试验证。',
++'', '## 身份准确率','',
++f'人工完整真值覆盖 {len(accuracy)} 个合成场景，正确配对 {sum(int(x["correct"]) for x in accuracy)} 条，误配 {sum(int(x["wrong_matches"]) for x in accuracy)} 条，漏配 {sum(int(x["missed_matches"]) for x in accuracy)} 条。见 artifacts/matching_accuracy.csv 与 tests/matching_truth.json。其他场景 wrong_matches/missed_matches 仍为 NA，未将算法配对数当成准确率。',
++'', '## 真实前 20 例','',
++f'{sum(x["status"]=="OK" for x in real)}/{len(real)} 例成功解析、验证并生成。冻结 32 个唯一 Module，manifest 保存 SHA-256 和编译信息。输出见 [源码/PatchIR 对照](artifacts/v2-real/examples.md)，每例含 pairs.json 和 statistics.txt。OK 表示工具完成且配对满足类型约束，不代表真实语义匹配精度已由人工验收。',
++'', '| 序号 | 函数 | 输出行 | +/- 行 | 状态 |','|---|---|---|---|']
++for x in real:lines.append(f'| {x["index"]} | {x["function"]} | {x["lines"]} | {x["added"]}/{x["deleted"]} | {x["status"]} |')
++lines += ['', 'show_usage 现在只输出相关字符串内容差异，不混入无关 !dbg 变化。build_decode_table 的配对和控制流变化保留在诊断中，纯计算移动不再逐条重发；内存/调用跨块移动仍保守保留 +/-。没有对特定函数名称编写算法规则。',
++'', '## 性能','',
++'每种规模测试相同输入和单常量修改，各 3 次。记录单进程 GNU time 峰值 RSS，墙钟包括进程启动；不含预先 Verifier 的时间。',
++'', '| 指令数 | 负载 | 中位秒 | 最大 RSS KB | 匹配数 | 输出字节 |','|---|---|---|---|---|---|']
++for n in (10,100,1000,10000):
++ for workload in ('identical','constant-edit'):
++  rows=[x for x in perf if int(x['instructions'])==n and x['workload']==workload]
++  if all(x['status']=='PASS' for x in rows):lines.append(f'| {n} | {workload} | {statistics.median(float(x["elapsed_seconds"]) for x in rows):.6f} | {max(int(x["peak_rss_kb"]) for x in rows)} | {rows[0]["matched_instructions"]} | {rows[0]["output_bytes"]} |')
++  else:lines.append(f'| {n} | {workload} | 测试未完成 | NA | NA | NA |')
++lines += ['', '扩展单常量性能测试曾暴露大候选桶跳过导致长链漏配，已保存失败复现并加入 2000 指令回归；当前 10000 指令单常量修改仅输出对应指令 -/+。结果不能推广为大量基本块或复杂 Metadata 图的最坏情况保证。',
++'', '## 插件','',
++'libPatchIRPass.so 已生成；opt-18 18.1.3 加载 snapshot 成功，双 Module diff 与 CLI 字节一致。使用共享 LLVM 消除了原先的重复命令行选项注册崩溃。运行语法见 docs/V2_RUN.md，集成验证在 tests/test_plugin.py。',
++'', '## 最重要的三个剩余风险','',
++'1. 复杂或对称 CFG、重复 opcode 和未知数据流候选仍依赖启发式证据；真实 20 例缺少人工逐条配对真值，不能声称无误配。',
++'2. 拆分合并通过跨块指令身份与成员关系表达，不是完整的区域等价证明；内存 alias 分析、函数重命名和通用跨过程源修改归因未实现。',
++'3. 大量基本块的稠密全局分配是立方复杂度；高度共享 Metadata 的内容展开可能膨胀。单块 10000 指令性能通过不能消除这两类风险。',
++'', '## 后续建议与使用限制','',
++'先对困难真实样例的 pairs.json 建立人工真值，再决定候选阈值与回退策略；增加对称循环、同类型参数插入和 memory effects 的对抗集。下一步性能工作针对稀疏 CFG 候选分配和有共享定义的 Metadata 规范化。训练前应设置匹配精度门槛，并单独核验编译器优化引起的真实 IR 变化；本轮没有证明 IR 编辑等同于源代码编辑。',
++'', 'tokens 列明确标记 lexical-regex-v1，为词法计数，不是模型 tokenizer。score/confidence 是匹配证据分层而非校准概率。instructions_modified 为指令对数量，文本修改同时占一条删除和一条新增，不能重复相加。',
++'', '完整算法、边界和执行命令见 docs/V2_DESIGN.md、docs/V2_RUN.md。本轮源码补丁：artifacts/PatchIR-M-v2.patch。']
++(R/'REPORT.md').write_text('\n'.join(lines)+'\n')
++# Preserve failure statuses; explain, do not bless.
++issues=read('issues.csv')
++for row in issues:row['analysis']=notes.get(row['scenario'],'')
++with (R/'issues.csv').open('w') as f:w=csv.DictWriter(f,fieldnames=list(issues[0]));w.writeheader();w.writerows(issues)
+--- /dev/null
++++ b/docs/V2_DESIGN.md
+@@ -0,0 +1,28 @@
++# PatchIR-M v2 matching and serialization
++
++Implementation is local C++17 / LLVM 18; no external solver or tokenizer is required.
++
++## Identity pipeline
++
++1. Verify both original Modules. Clone both so inputs are never renamed or reordered. Strip debug info and DIAssignID, retain other metadata.
++2. Pair unique private constant initializers by value/type, resolve name permutations with temporary names. Compute target-function global initializer dependency closure; include referenced type layouts and called-function declaration ABI/attributes without including unrelated function bodies.
++3. Match arguments using compatible names, direct uses, unchanged-signature position, then bounded def-use neighborhoods through stack spills. Ambiguous inserted same-type parameters can remain unmatched. Anchor uniquely identified argument spill slots.
++4. Match entry blocks and unique instruction-content anchors, then surviving names with content evidence. On remaining candidates, use opcode/type/constant content, matched CFG neighbors, successor position, loop depth and dominator consistency; solve a padded maximum-weight assignment with Hungarian algorithm. Reject row/column ties rather than inherit an arbitrary block ID.
++5. Match instructions function-wide, including different blocks. Partition by typed opcode/constant structure and four rounds of operand/user neighborhoods with exact string interning (not hash equality). Propagate unique mapped-operand identities. Linear equal-length block alignment accepts exact identities or pure computations whose SSA inputs all agree and at most one literal changed. Remaining small candidate groups use unique mutual best typed operand evidence; a unique local role may change operands. PHIs use paired incoming predecessors and values, with type compatibility mandatory.
++6. Keep cross-block membership relations as diagnostic region evidence. A block's PatchIR label is still one-to-one for readable bbN output, while instruction membership can span multiple blocks (split/merge). No custom movement-event output is introduced.
++7. Rename all After Values temporarily, then assign paired Before names and collision-free new names. Rename BBs to bbN, sort PHI pairs by canonical predecessor, verify canonical functions. LLVM performs the actual Value serialization; no SSA rename strings are searched and replaced.
++8. Serialize instructions using a shared `ModuleSlotTracker`, the same numbering universe used for module metadata definitions. Expand metadata/attribute references by contents using a quote-aware single-pass scanner; cyclic metadata uses relative `!cycleN` backreferences. Meaningful TBAA/range/prof/loop/attributes remain visible. Metadata content is not dropped just to make tests pass.
++9. Compare canonical instruction text. Pure placement changes are omitted. Memory/call placement across blocks and relative effect-order inversions produce +/- even when instruction text is identical. Changed parameter order with unchanged function type is explicit. Deletions, additions and modified pairs remain ordinary LLVM-like +/- lines.
++10. Optional `--inline` runs after identities are fixed. It only compacts added, pure, single-use same-block producers, preserving the full LLVM-printed opcode/flags/operands in parenthesized expressions. Default is off. Depth and size limits are deterministic; size is a character heuristic, not a model token guarantee.
++
++## Diagnostics
++
++`--diagnostics pairs.json` includes original function-local bN:iN identities (debug intrinsics have been stripped), argument indices, paired/unmatched entries, block membership, matching reason, score, ordinal confidence, type compatibility, and operand agreement/conflict/unknown counts. PHI diagnostics compare value/predecessor pairs rather than textual incoming order. Confidence is a heuristic category, not an estimated probability. Operand conflicts may describe a legitimate modification; they are not automatically proof of an erroneous pair.
++
++`tests/matching_truth.json` is independently authored complete instruction pairing truth for 15 synthetic cases. `tests/evaluate_matching.py` computes TP/FP/FN, precision and recall. Other cases remain NA; real cases are not silently treated as ground truth.
++
++## Limits
++
++Matching is still conservative and heuristic, not a proof of program equivalence or source-edit causality. Compiler optimization can genuinely change IR; no source attribution is inferred from IR alone. CFG assignments do not solve full graph isomorphism. Cross-block matches do not prove arbitrary code motion legal. Unmatched same-type symmetric candidates can produce extra +/- output. Parameter mapping with indistinguishable roles remains ambiguous. Memory alias analysis is not used: reordered effects are conservatively emitted even if provably independent in another analysis.
++
++The large-instruction tests cover single blocks, not thousands of blocks. Dense block assignment is cubic; candidate refinement has bounded rounds and skips large ambiguous modification buckets instead of quadratic instruction DP. Metadata expansion can grow on highly shared graphs. General interprocedural body changes, function renaming, and graph-wide type-name normalization are outside this implementation.
+--- /dev/null
++++ b/docs/V2_RUN.md
+@@ -0,0 +1,30 @@
++# Run v2
++
++```bash
++cmake -S . -B build -G Ninja -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm
++cmake --build build -j4
++ctest --test-dir build --output-on-failure
++python3 tests/run_regression.py --timeout 60
++python3 scripts/evaluate_v2.py
++python3 scripts/benchmark_v2.py --repeats 3
++```
++
++The legacy strict oracle runner intentionally returns nonzero for remaining textual contract failures. It never updates expected.patchir. New correctness tests and ground-truth accuracy are separate CTest targets.
++
++```bash
++build/patchir-m diff --before before.ll --after after.ll \
++  --function target --diagnostics pairs.json --statistics
++python3 scripts/show_jsonl_examples.py --scope function
++```
++
++Example generation defaults to function scope with referenced global/type/declaration dependencies. It uses original source_diff, not a regenerated normalized-source diff. Frozen real input copies in tests/real_cases are SHA-256 checked by evaluate_v2.py; regeneration from the external JSONL is explicit via scripts/freeze_real_cases.py.
++
++```bash
++opt-18 -load-pass-plugin ./build/libPatchIRPass.so \
++  '-passes=patchir-diff</absolute/before.ll;function=target;output=/tmp/result.patchir>' \
++  -disable-output after.ll
++```
++
++The current Module supplied to opt is After. Before is independently parsed. Output defaults to stderr if output= is omitted. Paths containing pipeline delimiters `;`, `<`, `>`, `,` are not supported by this pipeline parameter syntax. CLI and plugin both default to no inlining. Snapshot remains available as patchir-snapshot. Shared LLVM linkage is required to avoid duplicate command-line option registration.
++
++Token statistics currently use explicitly labelled lexical-regex-v1 tokens, not an LLM tokenizer. Use a tokenizer matching the eventual training model before drawing model token-cost conclusions.

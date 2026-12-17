@@ -4,6 +4,7 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
+#include "llvm/IR/Verifier.h"
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/CommandLine.h"
@@ -13,8 +14,8 @@
 
 #include <cstdlib>
 #include <fstream>
-#include <memory>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -22,7 +23,7 @@ namespace {
 
 void printUsage(const char *Argv0) {
   llvm::outs()
-      << "PatchIR-M v1.0.0\n\n"
+      << "PatchIR-M v2.0.0\n\n"
       << "Usage:\n  " << Argv0
       << " diff --before before.ll --after after.ll [options]\n\n"
       << "Options:\n"
@@ -32,8 +33,12 @@ void printUsage(const char *Argv0) {
       << "  --function NAME        Restrict output to a function (repeatable)\n"
       << "  --context N            Context lines (reserved; default 0)\n"
       << "  --format text|json     Output format (default text)\n"
-      << "  --no-inline            Disable safe single-use expression inlining\n"
-      << "  --max-inline-depth N   Maximum inline expression depth (default 2)\n"
+      << "  --diagnostics PATH     Write identity pairing evidence as JSON\n"
+      << "  --inline               Opt in to expression compaction\n"
+      << "  --no-inline            Disable safe single-use expression "
+         "inlining\n"
+      << "  --max-inline-depth N   Maximum inline expression depth (default "
+         "2)\n"
       << "  --statistics           Print matching/edit statistics to stderr\n"
       << "  --help                 Show this help\n";
 }
@@ -58,6 +63,7 @@ int main(int argc, char **argv) {
   std::string AfterPath;
   std::string OutputPath;
   std::string Format = "text";
+  std::string DiagnosticsPath;
   patchirm::DiffOptions Options;
   bool Statistics = false;
 
@@ -97,6 +103,11 @@ int main(int argc, char **argv) {
       }
     } else if (Arg == "--format") {
       Format = NeedValue("--format");
+    } else if (Arg == "--diagnostics") {
+      DiagnosticsPath = NeedValue("--diagnostics");
+      Options.diagnostics = true;
+    } else if (Arg == "--inline") {
+      Options.inlineExpressions = true;
     } else if (Arg == "--no-inline") {
       Options.inlineExpressions = false;
     } else if (Arg == "--statistics") {
@@ -137,6 +148,9 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  if (llvm::verifyModule(*Before, &llvm::errs()) ||
+      llvm::verifyModule(*After, &llvm::errs()))
+    return 1;
   patchirm::DiffStats Stats;
   const std::string Patch =
       patchirm::generatePatchIR(*Before, *After, Options, Stats);
@@ -157,6 +171,14 @@ int main(int argc, char **argv) {
     OS << Result;
   }
 
+  if (!DiagnosticsPath.empty()) {
+    std::ofstream DS(DiagnosticsPath);
+    if (!DS) {
+      llvm::errs() << "error: cannot open diagnostics output\n";
+      return 1;
+    }
+    DS << patchirm::diagnosticsToJSON(Stats);
+  }
   if (Statistics)
     llvm::errs() << patchirm::statsToString(Stats) << "\n";
   return 0;

@@ -11,6 +11,7 @@ def norm(s):
  return '\n'.join(re.sub(r'^([+-])\s*',r'\1 ',x) for x in s.splitlines()).rstrip('\n')
 def call(cmd,timeout=120):return subprocess.run(cmd,text=True,capture_output=True,timeout=timeout)
 rows=[];stats=[];issues=[]
+truth=json.loads((P/"tests/matching_truth.json").read_text())
 for p in sorted((P/'tests/regression').iterdir()):
  if not p.is_dir():continue
  errors=[]
@@ -20,7 +21,7 @@ for p in sorted((P/'tests/regression').iterdir()):
  out='';st={};status='INVALID_INPUT' if errors else 'FAIL'
  if not errors:
   try:
-   r=call([args.bin,'diff','--before',str(p/'before.ll'),'--after',str(p/'after.ll'),'--no-inline','--statistics'],args.timeout)
+   r=call([args.bin,'diff','--before',str(p/'before.ll'),'--after',str(p/'after.ll'),'--no-inline','--statistics','--diagnostics',str(p/'pairs.json')],args.timeout)
    out=r.stdout;st=dict((k,int(v)) for k,v in re.findall(r'(\w+)=(\d+)',r.stderr))
    if r.returncode:errors.append(r.stderr)
    elif norm(out)==norm((p/'expected.patchir').read_text()):status='PASS'
@@ -28,7 +29,11 @@ for p in sorted((P/'tests/regression').iterdir()):
  (p/'actual.patchir').write_text(out)
  adds=sum(x.startswith('+') for x in out.splitlines());deletes=sum(x.startswith('-') for x in out.splitlines())
  rows.append(dict(scenario=p.name,status=status,diagnostic=' | '.join(errors)))
- stats.append(dict(scenario=p.name,total_lines=len(out.splitlines()),added_lines=adds,deleted_lines=deletes,modified_lines=st.get('instructions_modified','NA'),unchanged_instructions=st.get('instructions_matched',0)-st.get('instructions_modified',0),matched_instructions=st.get('instructions_matched','NA'),wrong_matches='NA',missed_matches='NA',tokens=len(re.findall(r'[%@]?[\w.]+|[^\s\w]',out)),false_diff_lines=adds+deletes if not (p/'expected.patchir').read_text() else 'NA'))
+ wrong=missed='NA'
+ if p.name in truth and (p/'pairs.json').exists():
+  actual={(x['before'],x['after']) for x in json.loads((p/'pairs.json').read_text())['pairs'] if x['kind']=='instruction'}
+  expected=set(map(tuple,truth[p.name]));wrong=len(actual-expected);missed=len(expected-actual)
+ stats.append(dict(scenario=p.name,total_lines=len(out.splitlines()),added_lines=adds,deleted_lines=deletes,modified_lines=st.get('instructions_modified','NA'),unchanged_instructions=st.get('instructions_matched',0)-st.get('instructions_modified',0),matched_instructions=st.get('instructions_matched','NA'),wrong_matches=wrong,missed_matches=missed,tokenizer='lexical-regex-v1',tokens=len(re.findall(r'[%@]?[\w.]+|[^\s\w]',out)),false_diff_lines=adds+deletes if not (p/'expected.patchir').read_text() else 'NA'))
  if status!='PASS':issues.append(dict(scenario=p.name,kind=status,detail='Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. '+ ' | '.join(errors)))
 write('test_summary.csv',rows);write('diff_statistics.csv',stats)
 if not issues:issues=[dict(scenario='none',kind='none',detail='')]
@@ -45,7 +50,7 @@ for n in (10,100,1000,10000):
   v=call([args.opt,'-passes=verify','-disable-output',str(p/(side+'.ll'))]);assert v.returncode==0,v.stderr
  start=time.perf_counter();status='PASS';out='';err='';rss='NA';matched='NA'
  try:
-  r=call(['/usr/bin/time','-f','PEAK_RSS_KB=%M',args.bin,'diff','--before',str(p/'before.ll'),'--after',str(p/'after.ll'),'--no-inline','--statistics'],args.timeout)
+  r=call(['/usr/bin/time','-f','PEAK_RSS_KB=%M',args.bin,'diff','--before',str(p/'before.ll'),'--after',str(p/'after.ll'),'--no-inline','--statistics','--diagnostics',str(p/'pairs.json')],args.timeout)
   out=r.stdout;err=r.stderr;status='PASS' if r.returncode==0 and not out else 'FAIL'
   m=re.search(r'PEAK_RSS_KB=(\d+)',err);rss=m.group(1) if m else 'NA'
   m=re.search(r'instructions_matched=(\d+)',err);matched=m.group(1) if m else 'NA'

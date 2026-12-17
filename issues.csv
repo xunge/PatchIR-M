@@ -1,20 +1,6 @@
-scenario,kind,detail
-A6_opcode,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
-B1_block_renumber,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
-B3_block_add,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
-B4_block_delete,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
-B5_block_split,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
-B6_block_merge,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
-B7_block_membership,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
-C4_phi_value,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
-C5_phi_block,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
-C6_phi_order,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
-C7_phi_add,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
-C8_phi_delete,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
-D7_join_path,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
-E1_single_move,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
-E2_sequence_move,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
-E3_move_preserve_use,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
-E4_move_change_user,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
-plugin_load,CRASH,LLVM command line option registered more than once; see tests/plugin_validation.txt
-performance_10000,TIMEOUT,Single-block identical inputs exceeded 60 seconds
+scenario,kind,detail,analysis
+B3_block_add,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. ",与 B5 输入相同，但预期要求删除再新增 ret；v2 保留 ret 身份。
+B4_block_delete,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. ",与 B6 输入相同，但预期要求删除再新增 ret；v2 保留 ret 身份。
+C5_phi_block,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. ",实际已表达 value/predecessor 变化；按 bb 排序输出与原预期 pair 顺序不同。
+C7_phi_add,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. ",实际新增前驱及 incoming 正确；旧 expected 在同一函数中重复 FUNC 头。
+C8_phi_delete,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. ",实际删除前驱及 incoming；区段顺序和 PHI pair 排序不同。
