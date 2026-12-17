@@ -1,0 +1,7 @@
+define i32 @f(i32 %x, i1 %c) {
+entry:
+  %a = add i32 %x, 1
+  %b = add i32 %x, 2
+  %v = sub i32 %b, %a
+  ret i32 %v
+}

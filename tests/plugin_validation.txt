@@ -1,0 +1,41 @@
+command: opt-18 -load-pass-plugin build/libPatchIRPass.so -passes=patchir-snapshot -disable-output tests/regression/A1_no_change/before.ll
+exit=-6
+opt-18: CommandLine Error: Option 'use-dereferenceable-at-point-semantics' registered more than once!
+LLVM ERROR: inconsistency in registered CommandLine options
+PLEASE submit a bug report to https://github.com/llvm/llvm-project/issues/ and include the crash backtrace.
+Stack dump:
+0.	Program arguments: /usr/bin/opt-18 -load-pass-plugin /home/jiang/projects/patchdec/PatchIR-M-v1.0.0/build/libPatchIRPass.so -passes=patchir-snapshot -disable-output /home/jiang/projects/patchdec/PatchIR-M-v1.0.0/tests/regression/A1_no_change/before.ll
+Stack dump without symbol names (ensure you have llvm-symbolizer in your PATH or set the environment var `LLVM_SYMBOLIZER_PATH` to point to it):
+0  libLLVM.so.18.1      0x000079c88346a3bf llvm::sys::PrintStackTrace(llvm::raw_ostream&, int) + 63
+1  libLLVM.so.18.1      0x000079c8834684f9 llvm::sys::RunSignalHandlers() + 89
+2  libLLVM.so.18.1      0x000079c88346ab00
+3  libc.so.6            0x000079c882266330
+4  libc.so.6            0x000079c8822bf8fc pthread_kill + 284
+5  libc.so.6            0x000079c88226627e gsignal + 30
+6  libc.so.6            0x000079c8822498ff abort + 223
+7  libLLVM.so.18.1      0x000079c8833c20c2 llvm::report_fatal_error(llvm::Twine const&, bool) + 450
+8  libLLVM.so.18.1      0x000079c8833c1efd
+9  libLLVM.so.18.1      0x000079c8833aca9c
+10 libLLVM.so.18.1      0x000079c88339d9d5 llvm::cl::Option::addArgument() + 133
+11 libPatchIRPass.so    0x000079c87fa6d6b2
+12 ld-linux-x86-64.so.2 0x000079c889cd671f
+13 ld-linux-x86-64.so.2 0x000079c889cd6824
+14 ld-linux-x86-64.so.2 0x000079c889cd25b2 _dl_catch_exception + 306
+15 ld-linux-x86-64.so.2 0x000079c889cddd6c
+16 ld-linux-x86-64.so.2 0x000079c889cd251c _dl_catch_exception + 156
+17 ld-linux-x86-64.so.2 0x000079c889cde154
+18 libc.so.6            0x000079c8822b8f74
+19 ld-linux-x86-64.so.2 0x000079c889cd251c _dl_catch_exception + 156
+20 ld-linux-x86-64.so.2 0x000079c889cd2669
+21 libc.so.6            0x000079c8822b8a53
+22 libc.so.6            0x000079c8822b902f dlopen + 111
+23 libLLVM.so.18.1      0x000079c883459001 llvm::sys::DynamicLibrary::getPermanentLibrary(char const*, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char>>*) + 49
+24 libLLVM.so.18.1      0x000079c88664014e llvm::PassPlugin::Load(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char>> const&) + 78
+25 opt-18               0x000060bfb02558fe
+26 opt-18               0x000060bfb025367d
+27 libLLVM.so.18.1      0x000079c88339fe94
+28 libLLVM.so.18.1      0x000079c8833a4526 llvm::cl::ParseCommandLineOptions(int, char const* const*, llvm::StringRef, llvm::raw_ostream*, char const*, bool) + 4294
+29 opt-18               0x000060bfb024fe89 main + 745
+30 libc.so.6            0x000079c88224b1ca
+31 libc.so.6            0x000079c88224b28b __libc_start_main + 139
+32 opt-18               0x000060bfb023e705 _start + 37

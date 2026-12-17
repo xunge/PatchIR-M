@@ -1,0 +1,5 @@
+instructions,status,elapsed_seconds,peak_rss_kb,matched_instructions,output_bytes
+10,PASS,0.006601,5120,10,0
+100,PASS,0.038595,5632,100,0
+1000,PASS,2.63588,10752,1000,0
+10000,TIMEOUT,60.305575,NA,NA,NA

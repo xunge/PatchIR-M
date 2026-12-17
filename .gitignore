@@ -1,0 +1,6 @@
+/build/
+/cmake-build-*/
+*.patchir
+*.json
+*.log
+.DS_Store

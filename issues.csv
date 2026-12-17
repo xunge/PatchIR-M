@@ -1,0 +1,20 @@
+scenario,kind,detail
+A6_opcode,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
+B1_block_renumber,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
+B3_block_add,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
+B4_block_delete,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
+B5_block_split,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
+B6_block_merge,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
+B7_block_membership,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
+C4_phi_value,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
+C5_phi_block,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
+C6_phi_order,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
+C7_phi_add,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
+C8_phi_delete,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
+D7_join_path,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
+E1_single_move,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
+E2_sequence_move,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
+E3_move_preserve_use,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
+E4_move_change_user,FAIL,"Strict expected text differs; inspect before.ll, after.ll, expected.patchir and actual.patchir. "
+plugin_load,CRASH,LLVM command line option registered more than once; see tests/plugin_validation.txt
+performance_10000,TIMEOUT,Single-block identical inputs exceeded 60 seconds
