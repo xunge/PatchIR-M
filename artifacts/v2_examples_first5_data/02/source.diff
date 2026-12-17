@@ -1,0 +1,37 @@
+--- programs/prog_util.c
++++ programs/prog_util.c
+@@ -2,23 +2,27 @@
+ xclose(struct file_stream *strm)
+ {
+ 	int ret = 0;
+-	if (strm->fd >= 0 && !strm->is_standard_stream) {
++
++	if (!strm->is_standard_stream) {
+ 		if (close(strm->fd) != 0) {
+ 			msg_errno("Error closing %"TS, strm->name);
+ 			ret = -1;
+ 		}
+ 		free(strm->name);
++	}
+ 
+-		if (strm->mmap_mem != NULL) {
++	if (strm->mmap_token != NULL) {
+ #ifdef _WIN32
+-			UnmapViewOfFile(strm->mmap_mem);
+-			CloseHandle((HANDLE)strm->mmap_token);
++		UnmapViewOfFile(strm->mmap_mem);
++		CloseHandle((HANDLE)strm->mmap_token);
+ #else
+-			munmap(strm->mmap_mem, strm->mmap_size);
++		munmap(strm->mmap_mem, strm->mmap_size);
+ #endif
+-			strm->mmap_mem = NULL;
+-		}
++		strm->mmap_token = NULL;
++	} else {
++		free(strm->mmap_mem);
+ 	}
++	strm->mmap_mem = NULL;
+ 	strm->fd = -1;
+ 	strm->name = NULL;
+ 	return ret;

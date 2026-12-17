@@ -1,0 +1,6 @@
+index,function,optimization,status,patch_lines,error
+1,show_usage,O0,OK,3,
+2,xclose,O0,OK,46,
+3,xclose,O1,OK,50,
+4,xclose,O2,OK,50,
+5,xclose,O3,OK,50,
